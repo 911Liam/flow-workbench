@@ -1,38 +1,54 @@
 # Flow Launcher 应用工作台
 
-适用于 Windows x64 上的 Flow Launcher 2.1.4。Flow 启动时加载 C# 适配器，由适配器启动 Rust 工作台。界面由本地 WebView2 加载随插件打包的 HTML、CSS 和 JavaScript。应用扫描、搜索排序、启动及热键由 Rust 实现。
+忘了应用名时，按 **`Ctrl + Shift + 空格`** 打开工作台，从图标网格里找到它。记得名字的一部分，也可以直接输入中文、拼音或英文缩写，再按 `Enter` 启动。
 
-## 安装和使用
+**[下载 Windows x64 插件包](https://github.com/911Liam/flow-workbench/releases/download/v0.6.2/FlowAppWorkbench-0.6.2-win-x64.zip)** · [查看最新版本](https://github.com/911Liam/flow-workbench/releases/latest)
 
-1. 从 [GitHub Releases](https://github.com/911Liam/flow-workbench/releases/latest) 下载 Windows x64 插件包并解压，把其中的 `FlowAppWorkbench` 文件夹放进 `%APPDATA%\FlowLauncher\Plugins`。`plugin.json` 应位于 `Plugins\FlowAppWorkbench\plugin.json`。
-2. 如果已安装旧版，覆盖原目录中的文件。通过系统托盘退出 Flow Launcher，再重新打开。
-3. 按 `Ctrl + Shift + Space` 直接打开工作台，也可以在 Flow 搜索框输入 `工作台` 或 `apps` 后回车。
+## 安装
 
-工作台从 Windows 应用文件夹读取桌面应用和商店应用。打开即可输入搜索；单击卡片或按 Enter 启动。右键可打开安装位置、收藏、分配分类，或把应用加入过滤列表。「常用」按从工作台成功启动的次数排序。
+已验证环境为 **Windows x64 + Flow Launcher 2.1.4**。工作台使用 Microsoft Edge WebView2 Runtime 显示界面，页面资源已随插件打包。
 
-扫描时按目标保留实际存在的桌面可执行文件、商店应用和已识别的 Windows 管理控制台。网页、文档、文件夹、独立脚本和卸载入口会被排除。Cheat Engine 优先保留主入口，缺少主入口时保留一个版本。OpenVPN GUI 正常显示。
+1. 下载并解压插件包。如果正在升级，先从系统托盘退出 Flow Launcher。
+2. 在资源管理器地址栏输入 `%APPDATA%\FlowLauncher\Plugins`，把解压得到的整个 `FlowAppWorkbench` 文件夹放进去。升级时覆盖同名文件。
+3. 重新打开 Flow Launcher，按 `Ctrl + Shift + 空格`。也可以在 Flow 搜索框输入 `工作台` 或 `apps`，然后回车。
 
-「全部」在未输入搜索词时先显示已安装应用，再显示 Windows 自带应用，例如相机、计算器和设置。工作台根据 Windows 自带的应用包、系统组件目录和管理工具路径识别自带应用。Visual Studio 开发者终端等借用 Windows 程序启动的快捷方式会留在已安装组。无法确认来源的条目也保留在已安装组。搜索仍会查找两个分组。
+如果找不到插件，检查清单文件的完整路径是否为 `%APPDATA%\FlowLauncher\Plugins\FlowAppWorkbench\plugin.json`。如果能通过 `apps` 打开，但快捷键没有响应，检查其他程序是否占用了这组按键。
 
-扫描时根据应用名、包标识和所属软件目录推荐用途分类。右键「移动到分类」可手动覆盖，也可点击「自动」恢复推荐。无法识别用途的应用保留为「未分类」。
+## 搜索与启动
 
-搜索框支持中文、拼音全拼（如 `weixin`）、声母首字母（如 `wx`）、英文驼峰缩写（如 `ps` 搜索 `PowerShell`）和容错（如 `chorme` 搜索 `Chrome`）。结果按匹配程度排序，使用频次会给相近结果加权。按 `Enter` 打开首项或当前选中项，按 `↓` 进入图标网格后用方向键移动，按 `Esc` 收起窗口。输入框尾部可清空搜索。
+| 想做什么 | 操作 |
+| --- | --- |
+| 按拼音找微信 | 输入 `weixin` 或 `wx` |
+| 按英文缩写找 PowerShell | 输入 `ps`。拼错字母也能匹配，例如 `chorme` 可以找到 Chrome |
+| 启动应用 | 单击图标，或在搜索框按 `Enter` 打开首项 |
+| 用键盘挑选结果 | 在搜索框按 `↓` 进入网格，用方向键选中应用，再按 `Enter` |
+| 收起工作台 | 按 `Esc`，或点击窗口外部 |
 
-应用名称最多显示两行。选中后可用底部按钮加入或取消收藏，右键菜单显示完整名称、来源、分类和路径。
+## 整理应用
 
-默认视图顶部单行最多展示 7 个常用应用，两组应用可折叠，底栏支持跳转。「已过滤」侧栏可单个或全部恢复手动隐藏的条目。点击窗口外会收起工作台，按全局快捷键可再次呼出。
+- **常用与收藏**：常用栏显示最多 7 个从工作台启动次数最多的应用。要固定自己的选择，右键图标选「加入收藏」，再从「收藏」查看。
+- **来源与分类**：「全部」将已安装应用和 Windows 自带应用分组展示。办公、开发、设计等用途分类会自动推荐；右键「移动到分类」可以手动调整，选「自动」可恢复推荐。
+- **过滤与恢复**：右键选「加到过滤」即可隐藏条目。点右上角「已过滤」，可逐项或全部恢复。
 
-如果 Flow 搜索结果提示快捷键已被占用，先调整占用程序的快捷键，再重启 Flow Launcher。Win11 Launchpad 默认也使用这个组合键。
+工作台读取 Windows 应用目录中的桌面程序、商店应用和已识别的系统管理工具。网页、文档、文件夹、卸载程序等入口会被过滤。便携软件若没有出现在列表里，可将指向主程序的快捷方式放入开始菜单（`Win + R` 输入 `shell:programs`），然后在工作台点刷新。
 
-## 构建
+## 从源码构建
 
-安装 Rust、.NET 10 SDK 和 Flow Launcher 2.1.4 后，从插件目录执行：
+构建需要 Rust 的 Windows MSVC 工具链、Visual Studio C++ 构建工具、.NET 10 SDK 和已安装的 Flow Launcher 2.1.4。在仓库根目录运行：
 
 ```powershell
-cargo build --release --locked --manifest-path Cargo.toml
-dotnet build adapter/Flow.Launcher.Plugin.AppWorkbench.csproj -c Release
+cargo build --release --locked
+dotnet build .\adapter\Flow.Launcher.Plugin.AppWorkbench.csproj -c Release
 ```
 
-如果 Flow Launcher 安装在其他位置，构建适配器时用 `-p:FlowInstallDir=完整路径` 指定安装目录。适配器按该目录中的 Flow 插件接口和 .NET 9 组件编译。
+Rust 负责应用扫描、搜索、启动和全局热键，C# 适配器对接 Flow Launcher。适配器默认从 `%LOCALAPPDATA%\FlowLauncher\app-2.1.4` 引用宿主组件；自定义安装目录可在 `dotnet build` 命令末尾加上 `"-p:FlowInstallDir=D:\你的安装目录"`。
 
-把 `plugin.json`、`workbench.png` 和 `adapter\bin\Release\net10.0\FlowAppWorkbench.WebAdapter.0.6.2.dll` 放在同一个插件目录。将 `target\release\flow-app-workbench.exe` 一并拷入并命名为 `FlowAppWorkbench.Web.0.6.2.exe`。
+打包 v0.6.2 时，将以下文件放入同一个 `FlowAppWorkbench` 文件夹：
+
+| 构建或源码文件 | 插件目录中的文件名 |
+| --- | --- |
+| `target\release\flow-app-workbench.exe` | `FlowAppWorkbench.Web.0.6.2.exe` |
+| `adapter\bin\Release\net10.0\FlowAppWorkbench.WebAdapter.0.6.2.dll` | `FlowAppWorkbench.WebAdapter.0.6.2.dll` |
+| `plugin.json`、`workbench.png` | 使用原文件名 |
+
+[MIT 许可证](LICENSE)

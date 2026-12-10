@@ -77,7 +77,23 @@ function icon(app) {
     i.src = app.icon;
     return i;
   }
-  return make("span", "icon fallback", Array.from(app.name)[0] || "◇");
+  const placeholder = make("span", "icon fallback", Array.from(app.name)[0] || "◇");
+  placeholder.dataset.id = app.id;
+  return placeholder;
+}
+function updateIcons(batch) {
+  const updated = new Map();
+  for (const [index, image] of batch) {
+    const app = state.apps[index];
+    if (app) {
+      app.icon = image;
+      updated.set(app.id, app);
+    }
+  }
+  document.querySelectorAll(".icon.fallback").forEach((node) => {
+    const app = updated.get(node.dataset.id);
+    if (app) node.replaceWith(icon(app));
+  });
 }
 function nameLabel(app) {
   const label = make("span", "name");
@@ -303,8 +319,12 @@ window.workbenchEvent = (type, data) => {
       break;
     case "preferences":
       state.prefs = data;
-      if (state.query) search();
-      else render();
+      paintFiltered();
+      paintTabs();
+      requestResults();
+      break;
+    case "icons":
+      updateIcons(data);
       break;
     case "results":
       if (data.query !== state.query) return;

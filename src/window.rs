@@ -47,7 +47,9 @@ enum Command {
 }
 enum Event {
     Request(Command),
-    Scanned(WinResult<Vec<App>>),
+    Catalog(Vec<App>),
+    Icons(Vec<(usize, String)>),
+    ScanFinished(WinResult<()>),
 }
 struct Workbench {
     view: WebView,
@@ -318,39 +320,69 @@ impl Workbench {
         let tx = self.sender.clone();
         let handle = window.0 as usize;
         std::thread::spawn(move || {
+            let dispatch = |event| {
+                tx.send(event).is_ok()
+                    && unsafe {
+                        PostMessageW(Some(HWND(handle as _)), DISPATCH, WPARAM(0), LPARAM(0))
+                            .is_ok()
+                    }
+            };
             let result = unsafe {
                 CoInitializeEx(None, COINIT_APARTMENTTHREADED)
                     .ok()
                     .and_then(|()| {
-                        let apps = read_apps();
+                        let result = read_apps().map(|entries| {
+                            let (apps, items): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+                            if !dispatch(Event::Catalog(apps)) {
+                                return;
+                            }
+                            // Shell interfaces stay on this apartment. Batch indices refer to
+                            // the catalog just sent; another scan starts only after ScanFinished.
+                            let mut batch = Vec::new();
+                            for (index, item) in items.into_iter().enumerate() {
+                                if let Some(icon) = crate::icons::shell_icon(&item) {
+                                    batch.push((index, icon));
+                                    if batch.len() == 16
+                                        && !dispatch(Event::Icons(std::mem::take(&mut batch)))
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                            if !batch.is_empty() {
+                                dispatch(Event::Icons(batch));
+                            }
+                        });
                         CoUninitialize();
-                        apps
+                        result
                     })
             };
-            if tx.send(Event::Scanned(result)).is_ok() {
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(handle as _)), DISPATCH, WPARAM(0), LPARAM(0));
-                }
-            }
+            dispatch(Event::ScanFinished(result));
         });
     }
     unsafe fn drain(&mut self, window: HWND) {
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::Scanned(result) => {
+                Event::Catalog(apps) => {
+                    let was_loaded = self.loaded;
+                    self.apps = apps;
+                    self.loaded = true;
+                    self.catalog();
+                    if was_loaded {
+                        self.notice(format!("已更新 {} 个应用", self.apps.len()));
+                    }
+                }
+                Event::Icons(batch) => {
+                    self.emit("icons", json!(batch));
+                    for (index, icon) in batch {
+                        self.apps[index].icon = Some(icon);
+                    }
+                }
+                Event::ScanFinished(result) => {
                     self.busy = false;
-                    match result {
-                        Ok(apps) => {
-                            let was_loaded = self.loaded;
-                            self.apps = apps;
-                            self.loaded = true;
-                            self.catalog();
-                            if was_loaded {
-                                self.notice(format!("已更新 {} 个应用", self.apps.len()));
-                            }
-                        }
-                        Err(error) => self.notice(format!("读取应用失败：{error}")),
-                    };
+                    if let Err(error) = result {
+                        self.notice(format!("读取应用失败：{error}"));
+                    }
                     self.emit("busy", json!(false));
                 }
                 Event::Request(command) => self.command(window, command),
@@ -387,6 +419,7 @@ impl Workbench {
                 } else {
                     self.refresh(window)
                 }
+                self.emit("busy", json!(self.busy));
             }
             Command::Refresh => self.refresh(window),
             Command::Resize { edge } => {

@@ -63,7 +63,7 @@ impl Drop for ItemIdList {
     }
 }
 
-pub fn read_apps() -> Result<Vec<App>> {
+pub fn read_apps() -> Result<Vec<(App, IShellItem)>> {
     // This is the same Windows Shell namespace as Explorer's AppsFolder.
     unsafe {
         let folder_path = ItemIdList(SHGetKnownFolderIDList(&FOLDERID_AppsFolder, 0, None)?);
@@ -86,7 +86,7 @@ pub fn read_apps() -> Result<Vec<App>> {
         let inbox = InboxCatalog::new(&windows_dir);
         let mut apps = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut cheat_engine: Option<(u8, App)> = None;
+        let mut cheat_engine: Option<(u8, App, IShellItem)> = None;
         if let Some(entries) = entries {
             loop {
                 let mut child = [std::ptr::null_mut()];
@@ -99,26 +99,26 @@ pub fn read_apps() -> Result<Vec<App>> {
                 if path.is_null() {
                     continue;
                 }
-                if let Ok(Some((app, entry))) = read_app(ItemIdList(path), &inbox) {
+                if let Ok(Some((app, item, entry))) = read_app(ItemIdList(path), &inbox) {
                     match entry {
                         Entry::CheatEngine(rank) => {
                             let key = (rank, app.search.name.as_str(), app.id.as_str());
-                            if cheat_engine.as_ref().is_none_or(|(other_rank, other)| {
+                            if cheat_engine.as_ref().is_none_or(|(other_rank, other, _)| {
                                 key < (*other_rank, other.search.name.as_str(), other.id.as_str())
                             }) {
-                                cheat_engine = Some((rank, app));
+                                cheat_engine = Some((rank, app, item));
                             }
                         }
-                        Entry::App if seen.insert(app.id.clone()) => apps.push(app),
+                        Entry::App if seen.insert(app.id.clone()) => apps.push((app, item)),
                         _ => {}
                     }
                 }
             }
         }
-        if let Some((_, app)) = cheat_engine {
-            apps.push(app);
+        if let Some((_, app, item)) = cheat_engine {
+            apps.push((app, item));
         }
-        apps.sort_by(|left, right| {
+        apps.sort_by(|(left, _), (right, _)| {
             left.search
                 .name
                 .cmp(&right.search.name)
@@ -128,7 +128,10 @@ pub fn read_apps() -> Result<Vec<App>> {
     }
 }
 
-unsafe fn read_app(path: ItemIdList, inbox: &InboxCatalog) -> Result<Option<(App, Entry)>> {
+unsafe fn read_app(
+    path: ItemIdList,
+    inbox: &InboxCatalog,
+) -> Result<Option<(App, IShellItem, Entry)>> {
     let item: IShellItem = SHCreateItemFromIDList(path.0)?;
     let name = shell_name(&item, SIGDN_NORMALDISPLAY)?;
     let id = shell_name(&item, SIGDN_DESKTOPABSOLUTEPARSING)?;
@@ -161,7 +164,6 @@ unsafe fn read_app(path: ItemIdList, inbox: &InboxCatalog) -> Result<Option<(App
         location
     };
     let suggested_category = crate::category::suggest(&name, &app_id, &location, is_inbox);
-    let icon = crate::icons::shell_icon(&item);
     Ok(Some((
         App {
             search: SearchIndex::new(&name),
@@ -169,11 +171,12 @@ unsafe fn read_app(path: ItemIdList, inbox: &InboxCatalog) -> Result<Option<(App
             id,
             location,
             directory,
-            icon,
+            icon: None,
             is_inbox,
             suggested_category,
             path,
         },
+        item,
         entry,
     )))
 }

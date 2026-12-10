@@ -144,6 +144,41 @@ mod tests {
             assert_eq!(result["height"].as_f64(), Some(40.));
             assert!(result["width"].as_f64().unwrap() > 100.);
             assert_eq!(result["name"], "应用测试");
+            view.evaluate_script(include_str!("../tests/search-ui.js"))
+                .unwrap();
+            let receive_json = || serde_json::from_str::<serde_json::Value>(&receive()).unwrap();
+            for query in ["t", "te", "t"] {
+                let message = receive_json();
+                assert_eq!(message["action"], "search");
+                assert_eq!(message["query"], query);
+            }
+            for id in ["system", "user", "system"] {
+                assert_eq!(
+                    receive_json(),
+                    serde_json::json!({"action":"launch", "id":id})
+                );
+            }
+            assert_eq!(
+                receive_json(),
+                serde_json::json!({"order":["system","user"], "sameCard":true, "sameTab":true})
+            );
+            for query in ["app", "pending"] {
+                let message = receive_json();
+                assert_eq!(message["action"], "search");
+                assert_eq!(message["query"], query);
+            }
+            assert_eq!(receive_json(), serde_json::json!({"action":"hide"}));
+            assert_eq!(
+                receive_json(),
+                serde_json::json!({
+                    "path":["a0","a3","a4","a4","a1","a0","a0","a1","a2","a4"],
+                    "clearedFromGrid":true, "cleared":true
+                })
+            );
+            for _ in 0..2 {
+                assert_eq!(receive_json(), serde_json::json!({"action":"openSettings"}));
+            }
+            assert_eq!(receive_json(), serde_json::json!({"shortcutsChecked":true}));
             drop(view);
             drop(context);
             DestroyWindow(window).unwrap();

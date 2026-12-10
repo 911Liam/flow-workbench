@@ -69,13 +69,14 @@ button:hover:not(:disabled) {
   border-radius: var(--radius-control);
 }
 main {
-  height: 100vh;
-  position: relative;
+  /* Keep the entire stroke inside the native rounded window clip. */
+  position: fixed;
+  inset: 1px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border: 1px solid #cfd8e4;
-  border-radius: var(--radius-window);
+  border: 1px solid #bdc9d8;
+  border-radius: calc(var(--radius-window) - 1px);
   background: var(--panel);
 }
 main > div:first-child {
@@ -265,8 +266,8 @@ main > div:first-child > div + div > div:nth-child(2) {
   color: var(--muted);
 }
 #frequentBarGrid,
-#userInstalledGrid,
 #searchGrid,
+#userInstalledGrid,
 #systemInstalledGrid {
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
@@ -322,13 +323,21 @@ main > div:first-child > div + div > div:nth-child(2) {
   justify-content: center;
   padding: 0 8px;
 }
-.card:hover {
+.card:hover:not(.selected) {
   transform: translateY(-1px);
   border-color: #bfdbfe;
 }
-.card.selected {
-  background: #eaf2ff;
-  border-color: #83aff7;
+button.card.selected {
+  background: #e4efff;
+  outline: none;
+}
+@media (forced-colors: active) {
+  button.card.selected {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+    border-color: ButtonBorder;
+  }
 }
 .icon {
   width: 44px;
@@ -613,6 +622,7 @@ h3 {
   font-weight: 600;
 }
 @media (max-width: 767px) {
+  #searchGrid,
   #userInstalledGrid,
   #systemInstalledGrid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -622,8 +632,8 @@ h3 {
     overflow-x: auto;
   }
 }
-  #searchGrid,
 @media (max-width: 539px) {
+  #searchGrid,
   #userInstalledGrid,
   #systemInstalledGrid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -633,6 +643,5 @@ h3 {
   * {
     animation: none !important;
     transition: none !important;
-  #searchGrid,
   }
 }

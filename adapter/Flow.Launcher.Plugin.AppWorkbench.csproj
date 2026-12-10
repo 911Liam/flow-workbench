@@ -1,7 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
-    <AssemblyName>FlowAppWorkbench.WebAdapter.0.6.2</AssemblyName>
+    <AssemblyName>FlowAppWorkbench.WebAdapter</AssemblyName>
+    <AssemblyName Condition="'$(Version)' != ''">FlowAppWorkbench.WebAdapter.$(Version)</AssemblyName>
     <DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences>
     <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>

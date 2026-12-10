@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>FlowAppWorkbench.WebAdapter.0.6.2</AssemblyName>
+    <DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences>
+    <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <Nullable>enable</Nullable>
+    <FlowInstallDir Condition="'$(FlowInstallDir)' == ''">$(LOCALAPPDATA)\FlowLauncher\app-2.1.4</FlowInstallDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Compile against the host's own .NET 9 binaries, even when using a newer SDK. -->
+    <Reference Include="$(FlowInstallDir)\Flow.Launcher.Plugin.dll;$(FlowInstallDir)\System.Private.CoreLib.dll;$(FlowInstallDir)\System.Runtime.dll;$(FlowInstallDir)\System.Collections.dll;$(FlowInstallDir)\System.Console.dll;$(FlowInstallDir)\System.Diagnostics.Process.dll;$(FlowInstallDir)\System.ComponentModel.Primitives.dll">
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+  <Target Name="CheckFlowInstall" BeforeTargets="ResolveReferences" Condition="!Exists('$(FlowInstallDir)\Flow.Launcher.Plugin.dll')">
+    <Error Text="Set FlowInstallDir to the Flow Launcher 2.1.4 installation directory." />
+  </Target>
+</Project>

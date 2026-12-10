@@ -55,6 +55,7 @@ struct Workbench {
     apps: Vec<App>,
     prefs: Preferences,
     path: PathBuf,
+    settings_backup: Option<PathBuf>,
     events: Receiver<Event>,
     sender: mpsc::Sender<Event>,
     ready: bool,
@@ -141,7 +142,10 @@ unsafe fn run_window() -> Result<()> {
                         loaded = Some(state);
                     }
                     Err(error) => {
-                        let text:Vec<u16>=format!("无法打开工作台。请确认已安装 Microsoft Edge WebView2 Runtime。\n{error}").encode_utf16().chain([0]).collect();
+                        let text: Vec<u16> = format!("无法打开工作台。\n{error}")
+                            .encode_utf16()
+                            .chain([0])
+                            .collect();
                         MessageBoxW(
                             None,
                             windows::core::PCWSTR(text.as_ptr()),
@@ -169,12 +173,12 @@ impl Workbench {
         let path = PathBuf::from(std::env::var_os("APPDATA").ok_or("APPDATA is unavailable")?)
             .join("FlowAppWorkbench")
             .join("settings.json");
-        let prefs = load_preferences(&path)?;
         let cache =
             PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unavailable")?)
                 .join("FlowAppWorkbench")
                 .join("WebView2");
-        std::fs::create_dir_all(&cache)?;
+        std::fs::create_dir_all(&cache)
+            .map_err(|error| format!("无法创建缓存目录 {}：{error}", cache.display()))?;
         let mut context = WebContext::new(Some(cache));
         let (sender, events) = mpsc::channel();
         let requests = sender.clone();
@@ -191,13 +195,17 @@ impl Workbench {
                     }
                 }
             })
-            .build_as_child(&parent)?;
+            .build_as_child(&parent)
+            .map_err(|error| format!("请确认已安装 Microsoft Edge WebView2 Runtime。\n{error}"))?;
+        let (prefs, settings_backup) = load_preferences(&path)
+            .map_err(|error| format!("无法读取配置 {}：{error}", path.display()))?;
         Ok(Self {
             view,
             _context: context,
             apps: Vec::new(),
             prefs,
             path,
+            settings_backup,
             events,
             sender,
             ready: false,
@@ -357,7 +365,7 @@ impl Workbench {
                 true
             }
             Err(error) => {
-                self.notice(format!("保存失败：{error}"));
+                self.notice(format!("无法保存配置 {}：{error}", self.path.display()));
                 false
             }
         }
@@ -367,6 +375,12 @@ impl Workbench {
             Command::Ready => {
                 self.ready = true;
                 self.emit("preferences", json!(self.prefs));
+                if let Some(path) = self.settings_backup.take() {
+                    self.notice(format!(
+                        "已恢复默认配置。损坏的配置已备份到 {}",
+                        path.display()
+                    ));
+                }
                 self.focus_search(window);
                 if self.loaded {
                     self.catalog()

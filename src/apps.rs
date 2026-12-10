@@ -5,11 +5,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use windows::core::{w, Interface, Result};
-use windows::Win32::Foundation::{HWND, PROPERTYKEY};
+use windows::core::{w, Interface, Result, HSTRING};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, HWND, PROPERTYKEY};
 use windows::Win32::Storage::EnhancedStorage::{
     PKEY_AppUserModel_ID, PKEY_Link_Arguments, PKEY_Link_TargetParsingPath,
 };
+use windows::Win32::Storage::FileSystem::MoveFileW;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -230,12 +231,42 @@ pub struct Preferences {
     pub hidden: BTreeSet<String>,
 }
 
-pub fn load_preferences(path: &Path) -> io::Result<Preferences> {
-    match fs::read(path) {
-        Ok(contents) => Ok(serde_json::from_slice(&contents)?),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Preferences::default()),
-        Err(error) => Err(error),
+pub fn load_preferences(path: &Path) -> io::Result<(Preferences, Option<PathBuf>)> {
+    let contents = match fs::read(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((Preferences::default(), None))
+        }
+        Err(error) => return Err(error),
+    };
+    if let Ok(prefs) = serde_json::from_slice(&contents) {
+        return Ok((prefs, None));
     }
+    // Move without replacement, even when a previous backup already exists.
+    let source = HSTRING::from(path.as_os_str());
+    for index in 1u64.. {
+        let backup = path.with_extension(format!("corrupt-{index}.json"));
+        let destination = HSTRING::from(backup.as_os_str());
+        match unsafe { MoveFileW(&source, &destination) } {
+            Ok(()) => return Ok((Preferences::default(), Some(backup))),
+            Err(error)
+                if [
+                    ERROR_ALREADY_EXISTS.to_hresult(),
+                    ERROR_FILE_EXISTS.to_hresult(),
+                ]
+                .contains(&error.code()) =>
+            {
+                continue
+            }
+            Err(error) => {
+                return Err(io::Error::other(format!(
+                    "无法备份到 {}：{error}",
+                    backup.display()
+                )))
+            }
+        }
+    }
+    Err(io::Error::other("配置备份文件过多"))
 }
 
 pub fn save_preferences(path: &Path, preferences: &Preferences) -> io::Result<()> {
@@ -244,4 +275,43 @@ pub fn save_preferences(path: &Path, preferences: &Preferences) -> io::Result<()
     let temporary = path.with_extension("tmp");
     fs::write(&temporary, serde_json::to_vec(preferences)?)?;
     fs::rename(temporary, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn recovers_invalid_settings_without_overwriting_older_backups() -> io::Result<()> {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("flow-settings-{}-{timestamp}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("settings.json");
+        assert!(load_preferences(&path)?.1.is_none());
+        assert!(load_preferences(&dir).is_err());
+
+        let previous = path.with_extension("corrupt-1.json");
+        fs::write(&previous, b"previous")?;
+        fs::write(&path, b"{truncated")?;
+        let (mut prefs, backup) = load_preferences(&path)?;
+        let backup = backup.unwrap();
+        assert_eq!(fs::read(&backup)?, b"{truncated");
+        assert_eq!(fs::read(&previous)?, b"previous");
+        assert!(prefs.favorites.is_empty());
+        prefs.favorites.insert("app".into());
+        save_preferences(&path, &prefs)?;
+        let (saved, backup_again) = load_preferences(&path)?;
+        assert!(saved.favorites.contains("app"));
+        assert!(backup_again.is_none());
+
+        for file in [path, previous, backup] {
+            fs::remove_file(file)?;
+        }
+        fs::remove_dir(dir)
+    }
 }

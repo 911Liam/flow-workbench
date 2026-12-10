@@ -266,6 +266,7 @@ main > div:first-child > div + div > div:nth-child(2) {
 }
 #frequentBarGrid,
 #userInstalledGrid,
+#searchGrid,
 #systemInstalledGrid {
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
@@ -314,7 +315,8 @@ main > div:first-child > div + div > div:nth-child(2) {
     background 0.14s;
   overflow: hidden;
 }
-#groupedListsContainer .card {
+#groupedListsContainer .card,
+#searchGrid .card {
   aspect-ratio: 1;
   min-height: 0;
   justify-content: center;
@@ -620,6 +622,7 @@ h3 {
     overflow-x: auto;
   }
 }
+  #searchGrid,
 @media (max-width: 539px) {
   #userInstalledGrid,
   #systemInstalledGrid {
@@ -630,5 +633,6 @@ h3 {
   * {
     animation: none !important;
     transition: none !important;
+  #searchGrid,
   }
 }

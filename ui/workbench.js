@@ -30,7 +30,6 @@ const category = (a) =>
     state.prefs.categories[a.id] ?? a.suggestedCategory ?? "未分类",
   uses = (a) => state.prefs.launches[a.id] || 0;
 const source = (a) => (a.system ? "Windows 自带" : "已安装应用");
-const appById = (id) => state.apps.find((a) => a.id === id);
 const make = (tag, cls, text) => {
   const n = document.createElement(tag);
   if (cls) n.className = cls;
@@ -112,12 +111,16 @@ function nameLabel(app) {
   return label;
 }
 function select(id) {
+  const previous = state.selected;
   state.selected = id;
-  document.querySelectorAll(".card").forEach((c) => {
-    const on = c.dataset.id === id;
-    c.classList.toggle("selected", on);
-    c.setAttribute("aria-pressed", String(on));
-  });
+  for (const changed of new Set([previous, id])) {
+    if (!changed) continue;
+    const on = changed === id;
+    document.querySelectorAll(`.card[data-id="${CSS.escape(changed)}"]`).forEach((c) => {
+      c.classList.toggle("selected", on);
+      c.setAttribute("aria-pressed", String(on));
+    });
+  }
   const footer = el("footerFavoriteBtn");
   footer.disabled = !id;
   footer.textContent = id
@@ -167,6 +170,7 @@ function card(app, compact) {
   const c = make("button", compact ? "card compact" : "card");
   c.dataset.id = app.id;
   c.setAttribute("aria-label", app.name);
+  c.setAttribute("aria-pressed", "false");
   c.append(icon(app));
   const label = nameLabel(app);
   if (compact) {
@@ -215,9 +219,7 @@ function paintTabs() {
     }),
   );
 }
-function render() {
-  paintTabs();
-  const found = visible();
+function renderBrowse(found) {
   const top = scopeApps()
     .filter((a) => uses(a) > 0)
     .sort((a, b) => uses(b) - uses(a))
@@ -225,7 +227,6 @@ function render() {
   el("frequentBarSection").hidden = !(
     state.scope === "all" &&
     state.category === categories[0] &&
-    !state.query &&
     top.length
   );
   el("frequentBarCount").textContent = `${top.length} / ${FREQUENT_LIMIT}`;
@@ -246,14 +247,26 @@ function render() {
     );
     el(jump).disabled = !items.length;
   }
-  el("emptyState").hidden = !!found.length || el("refreshAppsBtn").disabled;
-  el("statusSummary").textContent = el("refreshAppsBtn").disabled
+}
+let resultCount = 0;
+let request = 0;
+let waitingForResults = false;
+let pendingLaunch = false;
+function paintStatus() {
+  const scanning = el("refreshAppsBtn").disabled && !state.apps.length;
+  el("emptyState").hidden = !!resultCount || scanning || waitingForResults;
+  el("statusSummary").textContent = scanning
     ? "正在读取应用…"
-    : `${found.length} 个应用`;
+    : waitingForResults
+      ? "正在搜索…"
+      : `${resultCount} 个应用`;
+}
+function paintFiltered() {
   const filtered = state.apps.filter((a) => hidden(a.id));
   el("filteredCountBadge").textContent = filtered.length;
   el("drawerCountBadge").textContent = filtered.length;
   el("clearAllFilteredBtn").disabled = !filtered.length;
+  if (el("filterDrawer").hidden) return;
   el("filteredListContainer").replaceChildren(
     ...(filtered.length
       ? filtered.map((a) => {
@@ -270,29 +283,55 @@ function render() {
         })
       : [make("small", "", "当前没有被过滤的应用")]),
   );
-  const selected = found.some((a) => a.id === state.selected)
-    ? state.selected
-    : state.query
-      ? found[0]?.id
-      : null;
-  select(selected || null);
 }
-let pendingLaunch = null,
-  answered = "";
+function paintResults() {
+  const found = waitingForResults ? [] : visible();
+  const searching = !!state.query;
+  el("groupedListsContainer").hidden = searching;
+  el("sourceJumps").hidden = searching;
+  const grid = el("searchGrid");
+  grid.hidden = !searching;
+  if (searching) {
+    el("frequentBarSection").hidden = true;
+    grid.replaceChildren(...found.map((app) => card(app, false)));
+    select(found[0]?.id ?? null);
+  } else {
+    grid.replaceChildren();
+    renderBrowse(found);
+    select(found.some((app) => app.id === state.selected) ? state.selected : null);
+  }
+  resultCount = found.length;
+  paintStatus();
+}
+function render() {
+  paintTabs();
+  paintResults();
+}
+function requestResults() {
+  request++;
+  waitingForResults = !!state.query;
+  state.matches.clear();
+  if (waitingForResults) send("search", { query: state.query, request });
+  paintResults();
+}
 function search() {
-  pendingLaunch = null;
-  answered = "";
+  pendingLaunch = false;
   state.query = el("searchInput").value.trim();
   el("clearSearchBtn").hidden = !el("searchInput").value;
-  state.matches.clear();
-  if (state.query) send("search", { query: state.query });
-  else render();
+  requestResults();
+}
+function clearSearch() {
+  const field = el("searchInput");
+  field.value = "";
+  search();
+  field.focus();
 }
 function reset() {
   state.scope = "all";
   state.category = categories[0];
   el("searchInput").value = "";
   state.selected = null;
+  paintTabs();
   search();
   el("searchInput").focus();
 }
@@ -306,16 +345,19 @@ function drawer(open, returnFocus = true) {
   el("workbenchWindow")
     .querySelectorAll(":scope > :not(aside)")
     .forEach((n) => (n.inert = open));
-  if (open) el("closeFilterDrawerBtn").focus();
-  else if (returnFocus) el("openFilterDrawerBtn").focus();
+  if (open) {
+    paintFiltered();
+    el("closeFilterDrawerBtn").focus();
+  } else if (returnFocus) el("openFilterDrawerBtn").focus();
 }
 window.workbenchEvent = (type, data) => {
   switch (type) {
     case "catalog":
       state.apps = data;
       closeMenu();
-      if (state.query) search();
-      else render();
+      paintFiltered();
+      paintTabs();
+      requestResults();
       break;
     case "preferences":
       state.prefs = data;
@@ -327,20 +369,19 @@ window.workbenchEvent = (type, data) => {
       updateIcons(data);
       break;
     case "results":
-      if (data.query !== state.query) return;
-      answered = data.query;
+      if (!waitingForResults || data.request !== request) return;
+      waitingForResults = false;
       state.matches = new Map(data.items.map((item) => [item.id, item]));
-      render();
-      if (pendingLaunch === answered) {
-        pendingLaunch = null;
-        const first = visible()[0];
-        if (first) send("launch", { id: first.id });
+      paintResults();
+      if (pendingLaunch) {
+        pendingLaunch = false;
+        launchFirst();
       }
       break;
     case "busy":
       el("refreshAppsBtn").disabled = data;
       el("refreshAppsBtn").classList.toggle("busy", data);
-      render();
+      paintStatus();
       break;
     case "notice":
       toast(
@@ -359,11 +400,11 @@ window.workbenchEvent = (type, data) => {
 el("logoResetBtn").onclick = reset;
 el("resetFiltersBtn").onclick = reset;
 el("searchInput").oninput = search;
-el("clearSearchBtn").onclick = () => {
-  el("searchInput").value = "";
-  search();
-  el("searchInput").focus();
+el("searchInput").onfocus = () => {
+  if (state.query) select(firstCard()?.dataset.id ?? null);
 };
+el("searchInput").onblur = () => { pendingLaunch = false; };
+el("clearSearchBtn").onclick = clearSearch;
 el("refreshAppsBtn").onclick = () => send("refresh");
 for (const b of document.querySelectorAll("[data-scope]"))
   b.onclick = () => {
@@ -412,6 +453,37 @@ el("gridScrollArea").onscroll = () => {
   closeMenu();
 };
 document.addEventListener("contextmenu", (e) => e.preventDefault());
+function launchFirst() {
+  const first = firstCard();
+  if (first) send("launch", { id: first.dataset.id });
+}
+function firstCard() {
+  if (state.query) return el("searchGrid").firstElementChild;
+  return [...document.querySelectorAll(".card")].find((card) => !card.closest("[hidden]"));
+}
+function adjacentCard(buttons, current, key) {
+  const direction = key === "ArrowLeft" || key === "ArrowUp" ? -1 : 1;
+  const neighbor = buttons[buttons.indexOf(current) + direction] ?? current;
+  if (key === "ArrowLeft" || key === "ArrowRight") return neighbor;
+
+  const origin = current.getBoundingClientRect();
+  let next = neighbor;
+  let closestRow = Infinity;
+  let closestColumn = Infinity;
+  for (const button of buttons) {
+    const rect = button.getBoundingClientRect();
+    const row = (rect.top - origin.top) * direction;
+    const column = Math.abs(rect.left - origin.left);
+    // Hover can lift one card by a pixel within the same layout row.
+    if (row <= 2) continue;
+    if (row < closestRow - 2 || (Math.abs(row - closestRow) <= 2 && column < closestColumn)) {
+      next = button;
+      closestRow = row;
+      closestColumn = column;
+    }
+  }
+  return next;
+}
 document.addEventListener("keydown", (e) => {
   const field = el("searchInput");
   const editing = e.target.closest(
@@ -428,10 +500,15 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (e.key === "Escape") {
-    if (!el("contextMenu").hidden) closeMenu();
+    e.preventDefault();
+    if (e.repeat) return;
+    pendingLaunch = false;
+    if (field.value) {
+      drawer(false, false);
+      clearSearch();
+    } else if (!el("contextMenu").hidden) closeMenu();
     else if (!el("filterDrawer").hidden) drawer(false);
     else send("hide");
-    e.preventDefault();
     return;
   }
   if (!el("filterDrawer").hidden || !el("contextMenu").hidden) return;
@@ -462,45 +539,18 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (e.key === "Enter" && !e.repeat) {
-    if (input && state.query && answered !== state.query) {
-      pendingLaunch = state.query;
-      e.preventDefault();
-      return;
-    }
-    const id = active?.dataset.id || state.selected || visible()[0]?.id;
-    if (id) send("launch", { id });
+    if (active) send("launch", { id: active.dataset.id });
+    else if (waitingForResults) pendingLaunch = true;
+    else launchFirst();
     e.preventDefault();
     return;
   }
-  if (input && e.key !== "ArrowDown") return;
-  const buttons = [...document.querySelectorAll(".card")].filter(
-    (b) => b.offsetWidth && b.offsetHeight,
-  );
+  if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) return;
+  if (input && e.key !== "ArrowDown" && !(state.query && e.key === "ArrowUp")) return;
+  const buttons = [...document.querySelectorAll(".card")].filter((b) => !b.closest("[hidden]"));
   if (!buttons.length) return;
-  let next;
-  if (input) {
-    next = buttons.find((b) => b.dataset.id === state.selected) || buttons[0];
-  } else {
-    const idx = buttons.indexOf(active);
-    if (e.key === "ArrowLeft") next = buttons[idx - 1];
-    else if (e.key === "ArrowRight") next = buttons[idx + 1];
-    else if (["ArrowUp", "ArrowDown"].includes(e.key)) {
-      const r = active.getBoundingClientRect(),
-        dir = e.key === "ArrowUp" ? -1 : 1;
-      next = buttons
-        .map((b) => ({ b, r: b.getBoundingClientRect() }))
-        .filter((o) => (o.r.top - r.top) * dir > 2)
-        .sort(
-          (a, b) =>
-            Math.abs(a.r.top - r.top) - Math.abs(b.r.top - r.top) ||
-            Math.abs(a.r.left - r.left) - Math.abs(b.r.left - r.left),
-        )[0]?.b;
-    } else return;
-  }
-  if (next) {
-    next.focus();
-    select(next.dataset.id);
-  }
+  const next = input && !state.query ? buttons[0] : adjacentCard(buttons, active ?? buttons[0], e.key);
+  next.focus();
   e.preventDefault();
 });
 // Win32 supplies native resizing for the borderless surface.

@@ -33,7 +33,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 enum Command {
     Ready,
     Refresh,
-    Search { query: String },
+    Search { query: String, request: u64 },
     Launch { id: String },
     Locate { id: String },
     Favorite { id: String },
@@ -448,7 +448,7 @@ impl Workbench {
             Command::Search { query } => {
                 let search = SearchQuery::new(&query);
                 if search.is_empty() {
-                    self.emit("results", json!({"query":query,"items":[]}));
+                    self.emit("results", json!({"request":request,"items":[]}));
                     return;
                 }
                 let items: Vec<_> = self
@@ -471,7 +471,7 @@ impl Workbench {
                         }))
                     })
                     .collect();
-                self.emit("results", json!({"query":query,"items":items}));
+                self.emit("results", json!({"request":request,"items":items}));
             }
             Command::Launch { id } => {
                 if let Some(app) = self

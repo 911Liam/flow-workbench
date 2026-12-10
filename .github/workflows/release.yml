@@ -1,0 +1,109 @@
+name: Build and release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    outputs:
+      archive: ${{ steps.version.outputs.archive }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Select Windows Rust toolchain
+        run: rustup default stable-x86_64-pc-windows-msvc
+
+      - name: Check package version
+        id: version
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read Cargo metadata.' }
+          $version = ($meta.packages | Where-Object name -eq 'flow-app-workbench').version
+          if (!$version) { throw 'Plugin version is missing.' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and ($env:GITHUB_REF_NAME -cne "v$version" -or $version -notmatch '^\d+\.\d+\.\d+$')) {
+            throw "Expected a stable version tag matching Cargo.toml (v$version)."
+          }
+          "archive=FlowAppWorkbench-$version-win-x64.zip" >> $env:GITHUB_OUTPUT
+
+      - name: Test Rust code
+        run: cargo test --locked
+
+      - name: Fetch Flow Launcher 2.1.4 host assemblies
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'FlowLauncher-2.1.4-full.nupkg'
+          $url = 'https://github.com/Flow-Launcher/Flow.Launcher/releases/download/v2.1.4/FlowLauncher-2.1.4-full.nupkg'
+          curl.exe --fail --silent --show-error --location --retry 3 --output $archive $url
+          if ($LASTEXITCODE -ne 0) { throw 'Flow Launcher download failed.' }
+          if ((Get-FileHash -LiteralPath $archive).Hash -ne 'DBA6326C0A71AE1ADA60FF01AEC379C17195A745429EC0C6558A9D33797612DC') {
+            throw 'Flow Launcher package checksum mismatch.'
+          }
+          $destination = Join-Path $env:RUNNER_TEMP 'flow-2.1.4'
+          [IO.Compression.ZipFile]::ExtractToDirectory($archive, $destination)
+          "FLOW_INSTALL_DIR=$(Join-Path $destination 'lib/net9.0')" >> $env:GITHUB_ENV
+
+      - name: Build and verify plugin ZIP
+        shell: pwsh
+        run: ./package.ps1 -FlowInstallDir $env:FLOW_INSTALL_DIR
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-package
+          path: dist/${{ steps.version.outputs.archive }}
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: release-${{ github.ref }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64-package
+          path: dist
+
+      - name: Publish verified ZIP
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          ARCHIVE: ${{ needs.build.outputs.archive }}
+        run: |
+          set -euo pipefail
+          file="dist/$ARCHIVE"
+          if release=$(gh release view "$TAG" --json isDraft,assets); then
+            if [[ $(jq -r '.isDraft' <<<"$release") == true ]]; then
+              gh release upload "$TAG" "$file" --clobber
+              gh release edit "$TAG" --draft=false
+            else
+              digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+              jq -e --arg name "$ARCHIVE" --arg digest "$digest" \
+                'any(.assets[]; .name == $name and .digest == $digest)' <<<"$release" >/dev/null || {
+                echo 'A published release already exists with a different or missing asset.' >&2
+                exit 1
+              }
+            fi
+          else
+            gh release create "$TAG" "$file" --verify-tag --title "$TAG" --generate-notes
+          fi

@@ -24,6 +24,7 @@ use wry::{WebContext, WebView};
 pub const SHOW_WORKBENCH: u32 = WM_APP + 1;
 pub const CLOSE_WORKBENCH: u32 = WM_APP + 2;
 const DISPATCH: u32 = WM_APP + 3;
+pub const TOGGLE_WORKBENCH: u32 = WM_APP + 4;
 const SHOW_TIMER: usize = 1;
 const CATEGORIES: [&str; 7] = ["办公", "开发", "设计", "通讯", "娱乐", "系统工具", "未分类"];
 
@@ -41,6 +42,7 @@ enum Command {
     HideApp { id: String },
     Restore { id: String },
     RestoreAll,
+    OpenSettings,
     Hide,
     Drag,
     Resize { edge: u32 },
@@ -110,15 +112,8 @@ unsafe fn run_window() -> Result<()> {
         (&policy as *const DWMNCRENDERINGPOLICY).cast(),
         std::mem::size_of_val(&policy) as u32,
     );
-    let available = RegisterHotKey(
-        Some(window),
-        1,
-        MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-        VK_SPACE.0 as u32,
-    )
-    .is_ok();
     let handle = window.0 as usize;
-    std::thread::spawn(move || host::serve(handle, available));
+    std::thread::spawn(move || host::serve(handle));
     let mut loaded: Option<Box<RefCell<Workbench>>> = None;
     let mut message = MSG::default();
     loop {
@@ -127,11 +122,14 @@ unsafe fn run_window() -> Result<()> {
             -1 => return Err(Error::from_win32().into()),
             _ => {}
         }
-        if message.hwnd == window
-            && (message.message == WM_HOTKEY
-                || (message.message == WM_TIMER && message.wParam.0 == SHOW_TIMER))
-        {
+        let toggle = message.message == TOGGLE_WORKBENCH;
+        let delayed_show = message.message == WM_TIMER && message.wParam.0 == SHOW_TIMER;
+        if message.hwnd == window && (toggle || delayed_show) {
             let _ = KillTimer(Some(window), SHOW_TIMER);
+            if toggle && IsWindowVisible(window).as_bool() {
+                let _ = ShowWindow(window, SW_HIDE);
+                continue;
+            }
             if loaded.is_none() {
                 match Workbench::new(window) {
                     Ok(app) => {
@@ -445,7 +443,18 @@ impl Workbench {
             Command::Hide => {
                 let _ = ShowWindow(window, SW_HIDE);
             }
-            Command::Search { query } => {
+            Command::OpenSettings => {
+                if let Some(pid) = std::env::var("FLOW_WORKBENCH_HOST_PID")
+                    .ok()
+                    .and_then(|value| value.parse::<u32>().ok())
+                {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
+                if let Err(error) = host::write_status("openSettings") {
+                    self.notice(format!("无法打开 Flow Launcher 设置：{error}"));
+                }
+            }
+            Command::Search { query, request } => {
                 let search = SearchQuery::new(&query);
                 if search.is_empty() {
                     self.emit("results", json!({"request":request,"items":[]}));

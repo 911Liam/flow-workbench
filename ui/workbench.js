@@ -499,6 +499,12 @@ document.addEventListener("keydown", (e) => {
       field.focus();
     return;
   }
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && (e.code === "KeyI" || e.key.toLowerCase() === "i")) {
+    e.preventDefault();
+    pendingLaunch = false;
+    if (!e.repeat) send("openSettings");
+    return;
+  }
   if (e.key === "Escape") {
     e.preventDefault();
     if (e.repeat) return;

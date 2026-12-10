@@ -10,7 +10,7 @@
   </PropertyGroup>
   <ItemGroup>
     <!-- Compile against the host's own .NET 9 binaries, even when using a newer SDK. -->
-    <Reference Include="$(FlowInstallDir)\Flow.Launcher.Plugin.dll;$(FlowInstallDir)\System.Private.CoreLib.dll;$(FlowInstallDir)\System.Runtime.dll;$(FlowInstallDir)\System.Collections.dll;$(FlowInstallDir)\System.Console.dll;$(FlowInstallDir)\System.Diagnostics.Process.dll;$(FlowInstallDir)\System.ComponentModel.Primitives.dll">
+    <Reference Include="$(FlowInstallDir)\Flow.Launcher.Plugin.dll;$(FlowInstallDir)\System.Private.CoreLib.dll;$(FlowInstallDir)\System.Runtime.dll;$(FlowInstallDir)\System.Collections.dll;$(FlowInstallDir)\System.Console.dll;$(FlowInstallDir)\System.Diagnostics.Process.dll;$(FlowInstallDir)\System.ComponentModel.Primitives.dll;$(FlowInstallDir)\PresentationCore.dll;$(FlowInstallDir)\PresentationFramework.dll;$(FlowInstallDir)\WindowsBase.dll;$(FlowInstallDir)\System.Xaml.dll">
       <Private>false</Private>
     </Reference>
   </ItemGroup>

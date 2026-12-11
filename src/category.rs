@@ -1,207 +1,121 @@
-//! Local purpose classification. More specific app names take precedence over suite paths.
-const RULES: &[(&str, &[&str])] = &[
-    (
-        "开发",
-        &[
-            "android studio",
-            "antigravity ide",
-            "application stack builder",
-            "application verifier",
-            "cursor",
-            "dev home",
-            "debuggable package manager",
-            "developer command prompt",
-            "developer powershell",
-            "visual studio",
-            "git bash",
-            "git cmd",
-            "git gui",
-            "inno setup",
-            "intellij idea",
-            "navicat",
-            "pgadmin",
-            "sql shell",
-            "postman",
-            "powershell 7",
-            "tortoise",
-            "windows app cert kit",
-            "windows software development kit",
-            "wireshark",
-            "wsl",
-            "zcode",
-            "zutty",
-            "微信开发者工具",
-            "cockpit tools",
-        ],
-    ),
-    (
-        "设计",
-        &[
-            "adobe photoshop",
-            "obs studio",
-            "snipaste",
-            "截图工具",
-            "画图",
-            "microsoft whiteboard",
-            "blend for visual studio",
-        ],
-    ),
-    (
-        "通讯",
-        &[
-            "微信",
-            "手机连接",
-            "localsend",
-            "隔空传送",
-            "todesk",
-            "uu远程",
-            "海康远程桌面",
-            "远程桌面连接",
-            "outlook",
-            "netcatty",
-        ],
-    ),
-    (
-        "娱乐",
-        &[
-            "dolby access",
-            "game bar",
-            "xbox",
-            "solitaire",
-            "potplayer",
-            "vlc media player",
-            "steam",
-            "cheat engine",
-            "雷电",
-            "红果免费短剧",
-            "媒体播放器",
-            "windows media player",
-            "资讯",
-        ],
-    ),
-    (
-        "办公",
-        &[
-            "excel",
-            "word",
-            "powerpoint",
-            "onenote",
-            "office 语言",
-            "sticky notes",
-            "便笺",
-            "chatgpt",
-            "copilot",
-            "grok bot",
-            "google chrome",
-            "microsoft edge",
-            "夸克网盘",
-            "microsoft to do",
-            "power automate",
-            "日记",
-            "计算器",
-            "记事本",
-            "录音机",
-            "相机",
-            "时钟",
-            "天气",
-        ],
-    ),
-    (
-        "系统工具",
-        &[
-            "family",
-            "bandizip",
-            "clash verge",
-            "flclash",
-            "proxifier",
-            "proxy checker",
-            "openvpn",
-            "启动easyconnect",
-            "magpie",
-            "flow launcher",
-            "海康交付助手",
-            "ivms-4200",
-            "火绒",
-            "微信输入法",
-            "迅雷",
-            "电脑管家",
-            "intel driver",
-            "intel® graphics",
-            "windows 安全中心",
-            "快速助手",
-            "powershell",
-            "odbc 数据源",
-        ],
-    ),
-];
+//! Local purpose classification driven by loaded category rules.
+//! More specific app names take precedence over suite paths and fallback rules.
 
-pub fn suggest(name: &str, identity: &str, path: &str, inbox: bool) -> &'static str {
+use crate::rules::{CategoryRule, CompiledRules};
+
+pub fn suggest(
+    rules: &CompiledRules,
+    name: &str,
+    identity: &str,
+    path: &str,
+    inbox: bool,
+) -> String {
     let name = name.trim().to_lowercase();
-    // Exact utility names win over product prefixes, e.g. 微信输入法 vs 微信.
-    for &(category, labels) in RULES {
-        if labels.contains(&name.as_str()) {
-            return category;
+    let ordered_layers = [
+        (&rules.user_category_rules, true),
+        (&rules.builtin_category_rules, false),
+    ];
+
+    // 1. Exact name match (user rules first, then built-in rules).
+    for (layer, _) in &ordered_layers {
+        for rule in *layer {
+            if rule.names.iter().any(|label| label == &name) {
+                return rule.category.clone();
+            }
         }
     }
-    let longest = RULES
-        .iter()
-        .flat_map(|(category, labels)| labels.iter().map(move |label| (*category, *label)))
-        .filter(|(_, label)| name.starts_with(label))
-        .max_by_key(|(_, label)| label.len());
-    if let Some((category, _)) = longest {
+
+    // 2. Longest prefix match across both layers; user rules break ties.
+    let mut longest_prefix: Option<(usize, bool, &str)> = None;
+    for &(layer, is_user) in &ordered_layers {
+        for rule in layer {
+            for label in &rule.names {
+                if !label.is_empty() && name.starts_with(label.as_str()) {
+                    let candidate = (label.len(), is_user, rule.category.as_str());
+                    if longest_prefix.is_none_or(|best| (candidate.0, candidate.1) > (best.0, best.1)) {
+                        longest_prefix = Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+    if let Some((_, _, category)) = longest_prefix {
+        return category.to_string();
+    }
+
+    // 3. Install path substring match.
+    let path = path.replace('/', "\\").to_lowercase();
+    if let Some(category) = find_first(&ordered_layers, |rule| {
+        rule.paths
+            .iter()
+            .any(|part| !part.is_empty() && path.contains(part.as_str()))
+    }) {
         return category;
     }
-    let path = path.replace('/', "\\").to_lowercase();
-    if [
-        "\\microsoft visual studio\\",
-        "\\windows kits\\",
-        "\\tortoisesvn\\",
-        "\\postgresql\\",
-        "\\git\\",
-    ]
-    .iter()
-    .any(|part| path.contains(part))
-        || name.contains("tools command prompt for vs")
-    {
-        return "开发";
+
+    // 4. Name keyword substring match.
+    if let Some(category) = find_first(&ordered_layers, |rule| {
+        rule.keywords
+            .iter()
+            .any(|kw| !kw.is_empty() && name.contains(kw.as_str()))
+    }) {
+        return category;
     }
-    if path.contains("\\cheat engine\\") || path.contains("\\videolan\\") {
-        return "娱乐";
-    }
-    if path.contains("\\openvpn\\") || path.contains("\\intel\\") {
-        return "系统工具";
-    }
+
+    // 5. Package family match.
     let family = identity
         .split('!')
         .next()
         .unwrap_or("")
+        .trim()
         .to_ascii_lowercase();
-    match family.as_str() {
-        "microsoft.windows.devhome_8wekyb3d8bbwe" => "开发",
-        "microsoftcorporationii.microsoftfamily_8wekyb3d8bbwe" => "系统工具",
-        "microsoft.xboxgamingoverlay_8wekyb3d8bbwe"
-        | "dolbylaboratories.dolbyaccess_rz1tebttyb220"
-        | "microsoft.gamingapp_8wekyb3d8bbwe"
-        | "microsoft.microsoftsolitairecollection_8wekyb3d8bbwe" => "娱乐",
-        _ if inbox => "系统工具",
-        _ => "未分类",
+    if !family.is_empty() {
+        if let Some(category) = find_first(&ordered_layers, |rule| {
+            rule.packages.iter().any(|pkg| pkg == &family)
+        }) {
+            return category;
+        }
     }
+
+    // 6. Inbox fallback or default category.
+    if inbox {
+        rules.inbox_fallback_category.clone()
+    } else {
+        rules.default_category.clone()
+    }
+}
+
+fn find_first(
+    layers: &[(&Vec<CategoryRule>, bool); 2],
+    predicate: impl Fn(&CategoryRule) -> bool,
+) -> Option<String> {
+    for (layer, _) in layers {
+        for rule in *layer {
+            if predicate(rule) {
+                return Some(rule.category.clone());
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn product_extensions_keep_their_own_purpose() {
-        assert_eq!(suggest("微信开发者工具", "", "", false), "开发");
-        assert_eq!(suggest("微信输入法", "", "", false), "系统工具");
-        assert_eq!(suggest("微信", "", "", false), "通讯");
+        let rules = CompiledRules::builtin();
+        assert_eq!(suggest(&rules, "微信开发者工具", "", "", false), "开发");
+        assert_eq!(suggest(&rules, "微信输入法", "", "", false), "系统工具");
+        assert_eq!(suggest(&rules, "微信", "", "", false), "通讯");
         assert_eq!(
-            suggest("Blend for Visual Studio Insiders", "", "", false),
+            suggest(&rules, "Blend for Visual Studio Insiders", "", "", false),
             "设计"
         );
         assert_eq!(
             suggest(
+                &rules,
                 "Settings",
                 "",
                 r"C:\Program Files\TortoiseSVN\bin\TortoiseProc.exe",
@@ -209,6 +123,25 @@ mod tests {
             ),
             "开发"
         );
-        assert_eq!(suggest("Unknown", "", "", false), "未分类");
+        assert_eq!(suggest(&rules, "Unknown", "", "", false), "未分类");
+        assert_eq!(suggest(&rules, "Unknown", "", "", true), "系统工具");
+    }
+
+    #[test]
+    fn user_rules_override_builtin_without_breaking_specific_variants() {
+        let rules = CompiledRules::from_user_json(
+            r#"{
+                "categoryRules": [
+                    { "category": "AI", "names": ["Cursor"] },
+                    { "category": "办公", "names": ["微信"] }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(suggest(&rules, "Cursor", "", "", false), "AI");
+        assert_eq!(suggest(&rules, "微信", "", "", false), "办公");
+        assert_eq!(suggest(&rules, "微信输入法", "", "", false), "系统工具");
+        assert_eq!(suggest(&rules, "微信开发者工具", "", "", false), "开发");
     }
 }

@@ -14,6 +14,7 @@
   --radius-control: 6px;
   --radius-badge: 4px;
   --hover: #eef2f6;
+  --grid-cols: 7;
   font-variant-numeric: tabular-nums;
 }
 * {
@@ -270,7 +271,7 @@ main > div:first-child > div + div > div:nth-child(2) {
 #userInstalledGrid,
 #systemInstalledGrid {
   display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-template-columns: repeat(var(--grid-cols, 7), minmax(0, 1fr));
   gap: 10px;
 }
 #frequentBarGrid {

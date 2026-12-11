@@ -4,9 +4,11 @@ mod apps;
 mod catalog_filter;
 mod category;
 mod host;
+mod i18n;
 mod icons;
 mod origin;
 mod page;
+mod rules;
 mod search;
 mod window;
 

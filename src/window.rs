@@ -1,6 +1,8 @@
 use crate::{
     apps::{load_preferences, read_apps, save_preferences, App, Preferences},
     host,
+    i18n::{self, Lang},
+    rules::CompiledRules,
     search::{highlight, weighted_score, SearchQuery},
 };
 use raw_window_handle::{RawWindowHandle, Win32WindowHandle, WindowHandle};
@@ -10,7 +12,11 @@ use std::{
     cell::RefCell,
     num::NonZeroIsize,
     path::PathBuf,
-    sync::mpsc::{self, Receiver},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+        mpsc::{self, Receiver},
+        Arc,
+    },
 };
 use windows::core::{w, Error, Result as WinResult};
 use windows::Win32::{
@@ -25,8 +31,13 @@ pub const SHOW_WORKBENCH: u32 = WM_APP + 1;
 pub const CLOSE_WORKBENCH: u32 = WM_APP + 2;
 const DISPATCH: u32 = WM_APP + 3;
 pub const TOGGLE_WORKBENCH: u32 = WM_APP + 4;
+pub const REFRESH_WORKBENCH: u32 = WM_APP + 5;
+pub const SET_LANGUAGE: u32 = WM_APP + 6;
 const SHOW_TIMER: usize = 1;
-const CATEGORIES: [&str; 7] = ["办公", "开发", "设计", "通讯", "娱乐", "系统工具", "未分类"];
+
+static PENDING_DISPATCH: AtomicBool = AtomicBool::new(false);
+static PENDING_REFRESH: AtomicBool = AtomicBool::new(false);
+static PENDING_HOST_LANG: AtomicU8 = AtomicU8::new(0);
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Deserialize)]
@@ -49,9 +60,9 @@ enum Command {
 }
 enum Event {
     Request(Command),
-    Catalog(Vec<App>),
-    Icons(Vec<(usize, String)>),
-    ScanFinished(WinResult<()>),
+    Catalog(u64, Vec<App>),
+    Icons(u64, Vec<(usize, String)>),
+    ScanFinished(u64, WinResult<()>),
 }
 struct Workbench {
     view: WebView,
@@ -59,12 +70,51 @@ struct Workbench {
     apps: Vec<App>,
     prefs: Preferences,
     path: PathBuf,
+    rules: CompiledRules,
+    rules_path: PathBuf,
+    rules_warning: Option<String>,
     settings_backup: Option<PathBuf>,
     events: Receiver<Event>,
     sender: mpsc::Sender<Event>,
     ready: bool,
     loaded: bool,
     busy: bool,
+    pending_refresh: bool,
+    scan_generation: u64,
+    active_generation: Arc<AtomicU64>,
+    host_lang: Option<Lang>,
+}
+
+struct ScanFinishGuard {
+    tx: mpsc::Sender<Event>,
+    handle: usize,
+    generation: u64,
+    sent: bool,
+}
+
+impl ScanFinishGuard {
+    fn dispatch(&self, event: Event) -> bool {
+        self.tx.send(event).is_ok()
+            && unsafe {
+                PostMessageW(Some(HWND(self.handle as _)), DISPATCH, WPARAM(0), LPARAM(0)).is_ok()
+            }
+    }
+
+    fn finish(mut self, result: WinResult<()>) {
+        self.sent = true;
+        let _ = self.dispatch(Event::ScanFinished(self.generation, result));
+    }
+}
+
+impl Drop for ScanFinishGuard {
+    fn drop(&mut self) {
+        if !self.sent {
+            let _ = self.dispatch(Event::ScanFinished(
+                self.generation,
+                Err(Error::from_hresult(E_FAIL)),
+            ));
+        }
+    }
 }
 
 pub fn run() -> Result<()> {
@@ -89,10 +139,15 @@ unsafe fn run_window() -> Result<()> {
     if RegisterClassW(&class) == 0 {
         return Err(Error::from_win32().into());
     }
+    let initial_lang = i18n::detect_system_lang();
+    let initial_title = match initial_lang {
+        Lang::Zh => w!("应用工作台"),
+        Lang::En => w!("App Workbench"),
+    };
     let window = CreateWindowExW(
         WS_EX_TOOLWINDOW,
         class.lpszClassName,
-        w!("应用工作台"),
+        initial_title,
         WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -142,14 +197,14 @@ unsafe fn run_window() -> Result<()> {
                         loaded = Some(state);
                     }
                     Err(error) => {
-                        let text: Vec<u16> = format!("无法打开工作台。\n{error}")
+                        let text: Vec<u16> = i18n::open_workbench_failed(initial_lang, &error)
                             .encode_utf16()
                             .chain([0])
                             .collect();
                         MessageBoxW(
                             None,
                             windows::core::PCWSTR(text.as_ptr()),
-                            w!("应用工作台"),
+                            initial_title,
                             MB_OK | MB_ICONERROR,
                         );
                         continue;
@@ -158,6 +213,7 @@ unsafe fn run_window() -> Result<()> {
             }
             if let Some(state) = &loaded {
                 state.borrow_mut().show(window);
+                state.borrow_mut().flush_pending(window);
             }
             // A page can send ready while WebView2 is still creating the controller.
             let _ = PostMessageW(Some(window), DISPATCH, WPARAM(0), LPARAM(0));
@@ -168,17 +224,41 @@ unsafe fn run_window() -> Result<()> {
     }
     Ok(())
 }
+fn resolve_data_dir(
+    override_dir: Option<std::ffi::OsString>,
+    fallback_root: Option<std::ffi::OsString>,
+    fallback_name: &str,
+) -> Result<PathBuf> {
+    if let Some(dir) = override_dir.filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    let root =
+        fallback_root.ok_or_else(|| format!("{fallback_name} base directory is unavailable"))?;
+    Ok(PathBuf::from(root).join("FlowAppWorkbench"))
+}
+
 impl Workbench {
     unsafe fn new(window: HWND) -> Result<Self> {
-        let path = PathBuf::from(std::env::var_os("APPDATA").ok_or("APPDATA is unavailable")?)
-            .join("FlowAppWorkbench")
-            .join("settings.json");
-        let cache =
-            PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unavailable")?)
-                .join("FlowAppWorkbench")
-                .join("WebView2");
+        let host_lang = std::env::var("FLOW_WORKBENCH_LANG")
+            .ok()
+            .as_deref()
+            .and_then(Lang::from_locale);
+        let fallback_lang = host_lang.unwrap_or_else(i18n::detect_system_lang);
+        let settings_dir = resolve_data_dir(
+            std::env::var_os("FLOW_WORKBENCH_SETTINGS_DIR"),
+            std::env::var_os("APPDATA"),
+            "APPDATA",
+        )?;
+        let path = settings_dir.join("settings.json");
+        let rules_path = settings_dir.join("rules.json");
+        let cache = resolve_data_dir(
+            std::env::var_os("FLOW_WORKBENCH_CACHE_DIR"),
+            std::env::var_os("LOCALAPPDATA"),
+            "LOCALAPPDATA",
+        )?
+        .join("WebView2");
         std::fs::create_dir_all(&cache)
-            .map_err(|error| format!("无法创建缓存目录 {}：{error}", cache.display()))?;
+            .map_err(|error| i18n::create_cache_failed(fallback_lang, &cache, &error))?;
         let mut context = WebContext::new(Some(cache));
         let (sender, events) = mpsc::channel();
         let requests = sender.clone();
@@ -196,22 +276,45 @@ impl Workbench {
                 }
             })
             .build_as_child(&parent)
-            .map_err(|error| format!("请确认已安装 Microsoft Edge WebView2 Runtime。\n{error}"))?;
+            .map_err(|error| i18n::webview_missing(fallback_lang, &error))?;
         let (prefs, settings_backup) = load_preferences(&path)
-            .map_err(|error| format!("无法读取配置 {}：{error}", path.display()))?;
+            .map_err(|error| i18n::load_settings_failed(fallback_lang, &path, &error))?;
+        let (rules, rules_warning) = CompiledRules::load_with_lang(&rules_path, fallback_lang);
         Ok(Self {
             view,
             _context: context,
             apps: Vec::new(),
             prefs,
             path,
+            rules,
+            rules_path,
+            rules_warning,
             settings_backup,
             events,
             sender,
             ready: false,
             busy: false,
             loaded: false,
+            pending_refresh: false,
+            scan_generation: 0,
+            active_generation: Arc::new(AtomicU64::new(0)),
+            host_lang,
         })
+    }
+    fn active_lang(&self) -> Lang {
+        i18n::resolve_lang(&self.rules.workbench.language, self.host_lang)
+    }
+    unsafe fn update_window_title(&self, window: HWND) {
+        let title = match self.active_lang() {
+            Lang::Zh => w!("应用工作台"),
+            Lang::En => w!("App Workbench"),
+        };
+        let _ = SetWindowTextW(window, title);
+    }
+    unsafe fn set_host_lang(&mut self, window: HWND, lang: Lang) {
+        self.host_lang = Some(lang);
+        self.update_window_title(window);
+        self.emit_config();
     }
     fn emit(&self, kind: &str, value: Value) {
         if self.ready {
@@ -224,6 +327,19 @@ impl Workbench {
     }
     fn notice(&self, message: impl AsRef<str>) {
         self.emit("notice", json!({"message":message.as_ref()}));
+    }
+    fn emit_config(&self) {
+        self.emit(
+            "config",
+            json!({
+                "lang": self.active_lang().code(),
+                "categories": self.rules.categories,
+                "defaultCategory": self.rules.default_category,
+                "frequentLimit": self.rules.workbench.frequent_limit,
+                "gridColumns": self.rules.workbench.grid_columns,
+                "showInboxApps": self.rules.workbench.show_inbox_apps,
+            }),
+        );
     }
     fn catalog(&self) {
         let apps: Vec<_> = self
@@ -310,78 +426,147 @@ impl Workbench {
         }
     }
     fn refresh(&mut self, window: HWND) {
+        let fallback_lang = self.host_lang.unwrap_or_else(i18n::detect_system_lang);
+        let (rules, warning) = CompiledRules::load_with_lang(&self.rules_path, fallback_lang);
+        self.rules = rules;
+        unsafe { self.update_window_title(window) };
+        self.emit_config();
+        if let Some(warning) = warning {
+            self.notice(warning);
+        }
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        self.active_generation
+            .store(self.scan_generation, Ordering::Release);
         if self.busy {
+            self.pending_refresh = true;
             return;
         }
+        self.start_scan(window);
+    }
+
+    fn start_scan(&mut self, window: HWND) {
+        self.pending_refresh = false;
         self.busy = true;
         self.emit("busy", json!(true));
+        let generation = self.scan_generation;
+        let active_generation = Arc::clone(&self.active_generation);
+        let scan_rules = self.rules.clone();
         let tx = self.sender.clone();
         let handle = window.0 as usize;
         std::thread::spawn(move || {
-            let dispatch = |event| {
-                tx.send(event).is_ok()
-                    && unsafe {
-                        PostMessageW(Some(HWND(handle as _)), DISPATCH, WPARAM(0), LPARAM(0))
-                            .is_ok()
-                    }
+            let guard = ScanFinishGuard {
+                tx,
+                handle,
+                generation,
+                sent: false,
             };
             let result = unsafe {
                 CoInitializeEx(None, COINIT_APARTMENTTHREADED)
                     .ok()
                     .and_then(|()| {
-                        let result = read_apps().map(|entries| {
+                        let result = read_apps(&scan_rules).map(|entries| {
+                            if active_generation.load(Ordering::Acquire) != generation {
+                                return;
+                            }
                             let (apps, items): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
-                            if !dispatch(Event::Catalog(apps)) {
+                            if !guard.dispatch(Event::Catalog(generation, apps)) {
                                 return;
                             }
                             // Shell interfaces stay on this apartment. Batch indices refer to
-                            // the catalog just sent; another scan starts only after ScanFinished.
+                            // the catalog just sent; newer scans supersede stale icon extraction.
                             let mut batch = Vec::new();
                             for (index, item) in items.into_iter().enumerate() {
+                                if active_generation.load(Ordering::Acquire) != generation {
+                                    return;
+                                }
                                 if let Some(icon) = crate::icons::shell_icon(&item) {
                                     batch.push((index, icon));
                                     if batch.len() == 16
-                                        && !dispatch(Event::Icons(std::mem::take(&mut batch)))
+                                        && !guard.dispatch(Event::Icons(
+                                            generation,
+                                            std::mem::take(&mut batch),
+                                        ))
                                     {
                                         return;
                                     }
                                 }
                             }
-                            if !batch.is_empty() {
-                                dispatch(Event::Icons(batch));
+                            if !batch.is_empty()
+                                && active_generation.load(Ordering::Acquire) == generation
+                            {
+                                guard.dispatch(Event::Icons(generation, batch));
                             }
                         });
                         CoUninitialize();
                         result
                     })
             };
-            dispatch(Event::ScanFinished(result));
+            guard.finish(result);
         });
     }
+
+    unsafe fn flush_pending(&mut self, window: HWND) {
+        loop {
+            let pending_lang = PENDING_HOST_LANG.swap(0, Ordering::AcqRel);
+            let need_dispatch = PENDING_DISPATCH.swap(false, Ordering::AcqRel);
+            let need_refresh = PENDING_REFRESH.swap(false, Ordering::AcqRel);
+            if pending_lang == 0 && !need_dispatch && !need_refresh {
+                break;
+            }
+            if pending_lang == 1 {
+                self.set_host_lang(window, Lang::Zh);
+            } else if pending_lang == 2 {
+                self.set_host_lang(window, Lang::En);
+            }
+            if need_dispatch {
+                self.drain(window);
+            }
+            if need_refresh {
+                self.refresh(window);
+            }
+        }
+    }
+
     unsafe fn drain(&mut self, window: HWND) {
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::Catalog(apps) => {
+                Event::Catalog(generation, apps) => {
+                    if generation != self.scan_generation {
+                        continue;
+                    }
                     let was_loaded = self.loaded;
                     self.apps = apps;
                     self.loaded = true;
                     self.catalog();
                     if was_loaded {
-                        self.notice(format!("已更新 {} 个应用", self.apps.len()));
+                        self.notice(i18n::updated_apps(self.active_lang(), self.apps.len()));
                     }
                 }
-                Event::Icons(batch) => {
+                Event::Icons(generation, batch) => {
+                    if generation != self.scan_generation {
+                        continue;
+                    }
                     self.emit("icons", json!(batch));
                     for (index, icon) in batch {
-                        self.apps[index].icon = Some(icon);
+                        if let Some(app) = self.apps.get_mut(index) {
+                            app.icon = Some(icon);
+                        }
                     }
                 }
-                Event::ScanFinished(result) => {
-                    self.busy = false;
-                    if let Err(error) = result {
-                        self.notice(format!("读取应用失败：{error}"));
+                Event::ScanFinished(generation, result) => {
+                    if generation != self.scan_generation && !self.pending_refresh {
+                        continue;
                     }
-                    self.emit("busy", json!(false));
+                    self.busy = false;
+                    if self.pending_refresh {
+                        self.pending_refresh = false;
+                        self.start_scan(window);
+                    } else {
+                        if let Err(error) = result {
+                            self.notice(i18n::scan_failed(self.active_lang(), &error));
+                        }
+                        self.emit("busy", json!(false));
+                    }
                 }
                 Event::Request(command) => self.command(window, command),
             }
@@ -395,21 +580,24 @@ impl Workbench {
                 true
             }
             Err(error) => {
-                self.notice(format!("无法保存配置 {}：{error}", self.path.display()));
+                self.notice(i18n::save_failed(self.active_lang(), &self.path, &error));
                 false
             }
         }
     }
     unsafe fn command(&mut self, window: HWND, command: Command) {
+        let lang = self.active_lang();
         match command {
             Command::Ready => {
                 self.ready = true;
+                self.update_window_title(window);
+                self.emit_config();
                 self.emit("preferences", json!(self.prefs));
+                if let Some(warning) = self.rules_warning.take() {
+                    self.notice(warning);
+                }
                 if let Some(path) = self.settings_backup.take() {
-                    self.notice(format!(
-                        "已恢复默认配置。损坏的配置已备份到 {}",
-                        path.display()
-                    ));
+                    self.notice(i18n::settings_recovered(lang, &path));
                 }
                 self.focus_search(window);
                 if self.loaded {
@@ -449,9 +637,14 @@ impl Workbench {
                     .and_then(|value| value.parse::<u32>().ok())
                 {
                     let _ = AllowSetForegroundWindow(pid);
+                } else {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                }
+                if self.rules.workbench.hide_on_blur {
+                    let _ = ShowWindow(window, SW_HIDE);
                 }
                 if let Err(error) = host::write_status("openSettings") {
-                    self.notice(format!("无法打开 Flow Launcher 设置：{error}"));
+                    self.notice(i18n::open_settings_failed(lang, &error));
                 }
             }
             Command::Search { query, request } => {
@@ -460,6 +653,8 @@ impl Workbench {
                     self.emit("results", json!({"request":request,"items":[]}));
                     return;
                 }
+                let q_trim = query.trim();
+                let q_lower = q_trim.to_lowercase();
                 let items: Vec<_> = self
                     .apps
                     .iter()
@@ -469,10 +664,12 @@ impl Workbench {
                             .prefs
                             .categories
                             .get(&app.id)
-                            .map_or(app.suggested_category, String::as_str);
-                        let relevance = search
-                            .score(&app.search)
-                            .or_else(|| category.contains(query.trim()).then_some(45))?;
+                            .map_or(app.suggested_category.as_str(), String::as_str);
+                        let localized_category = i18n::category_label(category, lang).to_lowercase();
+                        let relevance = search.score(&app.search).or_else(|| {
+                            (category.contains(q_trim) || localized_category.contains(&q_lower))
+                                .then_some(45)
+                        })?;
                         let launches = self.prefs.launches.get(&app.id).copied().unwrap_or(0);
                         Some(json!({
                             "id": app.id, "score": weighted_score(relevance, launches),
@@ -494,9 +691,11 @@ impl Workbench {
                             let count = next.launches.entry(id).or_default();
                             *count = count.saturating_add(1);
                             self.save(next);
-                            let _ = ShowWindow(window, SW_HIDE);
+                            if self.rules.workbench.hide_on_launch {
+                                let _ = ShowWindow(window, SW_HIDE);
+                            }
                         }
-                        Err(e) => self.notice(format!("启动失败：{e}")),
+                        Err(e) => self.notice(i18n::launch_failed(lang, &e)),
                     }
                 }
             }
@@ -517,7 +716,7 @@ impl Workbench {
                         SW_SHOWNORMAL,
                     );
                     if result.0 as isize <= 32 {
-                        self.notice("无法打开安装位置");
+                        self.notice(i18n::locate_failed(lang));
                     }
                 }
             }
@@ -525,7 +724,7 @@ impl Workbench {
                 let mut next = self.prefs.clone();
                 next.hidden.clear();
                 if self.save(next) {
-                    self.notice("已恢复全部已过滤应用");
+                    self.notice(i18n::restored_all(lang));
                 }
             }
             Command::Favorite { id }
@@ -540,32 +739,28 @@ impl Workbench {
                     next.favorites.insert(id);
                 }
                 if self.save(next) {
-                    self.notice(if added {
-                        "已加入收藏"
-                    } else {
-                        "已取消收藏"
-                    });
+                    self.notice(i18n::favorited(lang, added));
                 }
             }
             Command::HideApp { id } => {
                 let mut next = self.prefs.clone();
                 next.hidden.insert(id.clone());
                 if self.save(next) {
-                    self.emit("notice", json!({"message":"已加入过滤列表","undo":id}));
+                    self.emit("notice", json!({"message":i18n::hidden_app(lang),"undo":id}));
                 }
             }
             Command::Restore { id } => {
                 let mut next = self.prefs.clone();
                 next.hidden.remove(&id);
                 if self.save(next) {
-                    self.notice("已移出过滤列表");
+                    self.notice(i18n::restored_app(lang));
                 }
             }
             Command::Category { id, category } => {
                 let mut next = self.prefs.clone();
                 if category == "auto" {
                     next.categories.remove(&id);
-                } else if CATEGORIES.contains(&category.as_str()) {
+                } else if self.rules.categories.iter().any(|item| item == &category) {
                     next.categories.insert(id, category);
                 } else {
                     return;
@@ -601,7 +796,14 @@ unsafe extern "system" fn window_proc(
             return LRESULT(0);
         }
         WM_ACTIVATE if wparam.0 & 0xffff == WA_INACTIVE as usize => {
-            let _ = ShowWindow(window, SW_HIDE);
+            let data = GetWindowLongPtrW(window, GWLP_USERDATA) as *const RefCell<Workbench>;
+            let hide_on_blur = data
+                .as_ref()
+                .and_then(|cell| cell.try_borrow().ok())
+                .is_none_or(|app| app.rules.workbench.hide_on_blur);
+            if hide_on_blur {
+                let _ = ShowWindow(window, SW_HIDE);
+            }
             return LRESULT(0);
         }
         WM_DPICHANGED => {
@@ -621,16 +823,75 @@ unsafe extern "system" fn window_proc(
     }
     let data = GetWindowLongPtrW(window, GWLP_USERDATA) as *const RefCell<Workbench>;
     if let Some(data) = data.as_ref() {
-        if let Ok(mut app) = data.try_borrow_mut() {
-            match message {
+        match data.try_borrow_mut() {
+            Ok(mut app) => match message {
                 DISPATCH => {
                     app.drain(window);
+                    app.flush_pending(window);
+                    return LRESULT(0);
+                }
+                REFRESH_WORKBENCH => {
+                    app.refresh(window);
+                    app.flush_pending(window);
+                    return LRESULT(0);
+                }
+                SET_LANGUAGE => {
+                    let lang = if wparam.0 == 1 { Lang::En } else { Lang::Zh };
+                    app.set_host_lang(window, lang);
+                    app.flush_pending(window);
                     return LRESULT(0);
                 }
                 WM_SIZE => app.resize(window),
                 _ => {}
-            }
+            },
+            Err(_) => match message {
+                DISPATCH => {
+                    PENDING_DISPATCH.store(true, Ordering::Release);
+                    return LRESULT(0);
+                }
+                REFRESH_WORKBENCH => {
+                    PENDING_REFRESH.store(true, Ordering::Release);
+                    return LRESULT(0);
+                }
+                SET_LANGUAGE => {
+                    PENDING_HOST_LANG.store(if wparam.0 == 1 { 2 } else { 1 }, Ordering::Release);
+                    return LRESULT(0);
+                }
+                _ => {}
+            },
         }
     }
     DefWindowProcW(window, message, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_data_dir;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    #[test]
+    fn prefers_non_empty_override_dir_over_fallback() {
+        let dir = resolve_data_dir(
+            Some(OsString::from(r"C:\Flow\Settings\Plugins\FlowAppWorkbench")),
+            Some(OsString::from(r"C:\Users\demo\AppData\Roaming")),
+            "APPDATA",
+        )
+        .unwrap();
+        assert_eq!(
+            dir,
+            PathBuf::from(r"C:\Flow\Settings\Plugins\FlowAppWorkbench")
+        );
+
+        let fallback = resolve_data_dir(
+            Some(OsString::new()),
+            Some(OsString::from(r"C:\Users\demo\AppData\Roaming")),
+            "APPDATA",
+        )
+        .unwrap();
+        assert_eq!(
+            fallback,
+            PathBuf::from(r"C:\Users\demo\AppData\Roaming\FlowAppWorkbench")
+        );
+    }
 }

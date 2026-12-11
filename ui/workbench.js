@@ -2,9 +2,8 @@
 const el = (id) => document.getElementById(id);
 const send = (action, fields = {}) =>
   window.ipc.postMessage(JSON.stringify({ action, ...fields }));
-const FREQUENT_LIMIT = 7;
-const categories = [
-  "全部分类",
+const ALL_CATEGORY = "全部分类";
+const DEFAULT_CATEGORIES = [
   "办公",
   "开发",
   "设计",
@@ -13,23 +12,138 @@ const categories = [
   "系统工具",
   "未分类",
 ];
+const CATEGORY_LABELS_EN = {
+  办公: "Office",
+  开发: "Development",
+  设计: "Design",
+  通讯: "Communication",
+  娱乐: "Entertainment",
+  系统工具: "Utilities",
+  未分类: "Uncategorized",
+};
+const STRINGS = {
+  zh: {
+    pageTitle: "应用工作台",
+    logoTitle: "应用工作台（点击重置筛选）",
+    searchAria: "搜索应用",
+    searchPlaceholder: "搜索应用（支持拼音全拼 / 首字母）",
+    clearSearchTitle: "清空搜索",
+    refreshTitle: "刷新应用列表",
+    filterBtnTitle: "已过滤应用列表",
+    filteredLabel: "已过滤",
+    scopeAria: "视图",
+    scopeAll: "全部",
+    scopeFrequent: "常用",
+    scopeFavorite: "收藏",
+    allCategories: "全部分类",
+    frequentTitle: "常用",
+    viewAllFrequent: "全部常用 ›",
+    searchResultsAria: "搜索结果",
+    userGroup: "已安装应用",
+    systemGroup: "Windows 自带",
+    jumpUser: "已安装",
+    jumpSystem: "Windows 自带",
+    emptyText: "未找到匹配的应用",
+    resetFilters: "重置筛选",
+    viewFiltered: "查看已过滤",
+    drawerTitle: "已过滤列表",
+    restoreAll: "全部恢复",
+    closeDrawerAria: "关闭已过滤列表",
+    ctxLaunch: "打开应用",
+    ctxOpenLocation: "打开应用安装位置",
+    ctxOpenLocationTitle: "打开应用安装位置",
+    ctxNoLocationTitle: "Windows 未提供可打开的安装位置",
+    ctxAddFavorite: "加入收藏",
+    ctxRemoveFavorite: "取消收藏",
+    ctxSelectFavorite: "选择应用以收藏",
+    categoryLegend: "移动到分类",
+    autoCategory: (label) => `自动 · ${label}`,
+    ctxAddFilter: "加到过滤（不再显示）",
+    undo: "撤销",
+    scanning: "正在读取应用…",
+    searching: "正在搜索…",
+    appCount: (n) => `${n} 个应用`,
+    restoreOne: "移出过滤",
+    noFiltered: "当前没有被过滤的应用",
+  },
+  en: {
+    pageTitle: "App Workbench",
+    logoTitle: "App Workbench (click to reset filters)",
+    searchAria: "Search apps",
+    searchPlaceholder: "Search apps (name, initials, or pinyin)",
+    clearSearchTitle: "Clear search",
+    refreshTitle: "Refresh app list",
+    filterBtnTitle: "Hidden apps",
+    filteredLabel: "Hidden",
+    scopeAria: "View",
+    scopeAll: "All",
+    scopeFrequent: "Frequent",
+    scopeFavorite: "Favorites",
+    allCategories: "All Categories",
+    frequentTitle: "Frequent",
+    viewAllFrequent: "All Frequent ›",
+    searchResultsAria: "Search results",
+    userGroup: "Installed Apps",
+    systemGroup: "Windows Built-in",
+    jumpUser: "Installed",
+    jumpSystem: "Windows Built-in",
+    emptyText: "No matching apps found",
+    resetFilters: "Reset Filters",
+    viewFiltered: "View Hidden",
+    drawerTitle: "Hidden Apps",
+    restoreAll: "Restore All",
+    closeDrawerAria: "Close hidden apps",
+    ctxLaunch: "Open App",
+    ctxOpenLocation: "Open Install Location",
+    ctxOpenLocationTitle: "Open install location",
+    ctxNoLocationTitle: "Install location is unavailable from Windows",
+    ctxAddFavorite: "Add to Favorites",
+    ctxRemoveFavorite: "Remove Favorite",
+    ctxSelectFavorite: "Select an app to favorite",
+    categoryLegend: "Move to Category",
+    autoCategory: (label) => `Auto · ${label}`,
+    ctxAddFilter: "Hide App (Stop Showing)",
+    undo: "Undo",
+    scanning: "Scanning apps…",
+    searching: "Searching…",
+    appCount: (n) => (n === 1 ? "1 app" : `${n} apps`),
+    restoreOne: "Restore",
+    noFiltered: "No hidden apps",
+  },
+};
 const state = {
   apps: [],
+  lang: "zh",
+  categories: [...DEFAULT_CATEGORIES],
+  defaultCategory: "未分类",
+  frequentLimit: 7,
+  gridColumns: 7,
   prefs: { favorites: [], hidden: [], launches: {}, categories: {} },
   scope: "all",
-  category: categories[0],
+  category: ALL_CATEGORY,
   selected: null,
   context: null,
   query: "",
   matches: new Map(),
   collapsed: { user: false, system: false },
 };
+const t = (key, ...args) => {
+  const dict = STRINGS[state.lang] || STRINGS.zh;
+  const value = dict[key];
+  return typeof value === "function" ? value(...args) : value;
+};
+const categoryLabel = (cat) => {
+  if (cat === ALL_CATEGORY) return t("allCategories");
+  if (state.lang === "en") return CATEGORY_LABELS_EN[cat] || cat;
+  return cat;
+};
+const allCategories = () => [ALL_CATEGORY, ...state.categories];
 const fav = (id) => state.prefs.favorites.includes(id),
   hidden = (id) => state.prefs.hidden.includes(id);
 const category = (a) =>
-    state.prefs.categories[a.id] ?? a.suggestedCategory ?? "未分类",
+    state.prefs.categories[a.id] ?? a.suggestedCategory ?? state.defaultCategory,
   uses = (a) => state.prefs.launches[a.id] || 0;
-const source = (a) => (a.system ? "Windows 自带" : "已安装应用");
+const source = (a) => (a.system ? t("systemGroup") : t("userGroup"));
 const make = (tag, cls, text) => {
   const n = document.createElement(tag);
   if (cls) n.className = cls;
@@ -46,7 +160,7 @@ const scopeApps = () =>
 function visible() {
   const apps = scopeApps().filter(
     (a) =>
-      (state.category === categories[0] || category(a) === state.category) &&
+      (state.category === ALL_CATEGORY || category(a) === state.category) &&
       (!state.query || state.matches.has(a.id)),
   );
   if (state.query)
@@ -56,10 +170,42 @@ function visible() {
   else if (state.scope === "frequent") apps.sort((a, b) => uses(b) - uses(a));
   return apps;
 }
+function applyLocale() {
+  document.documentElement.lang = state.lang === "en" ? "en" : "zh-CN";
+  document.title = t("pageTitle");
+  el("logoResetBtn").title = t("logoTitle");
+  const field = el("searchInput");
+  field.setAttribute("aria-label", t("searchAria"));
+  field.placeholder = t("searchPlaceholder");
+  el("clearSearchBtn").title = t("clearSearchTitle");
+  el("refreshAppsBtn").title = t("refreshTitle");
+  el("openFilterDrawerBtn").title = t("filterBtnTitle");
+  el("openFilterDrawerLabel").textContent = t("filteredLabel");
+  el("scopeTabs").setAttribute("aria-label", t("scopeAria"));
+  el("scopeAllBtn").textContent = t("scopeAll");
+  el("scopeFrequentBtn").textContent = t("scopeFrequent");
+  el("scopeFavoriteBtn").textContent = t("scopeFavorite");
+  el("frequentBarTitle").textContent = t("frequentTitle");
+  el("viewAllFrequentBtn").textContent = t("viewAllFrequent");
+  el("searchGrid").setAttribute("aria-label", t("searchResultsAria"));
+  el("emptyStateText").textContent = t("emptyText");
+  el("resetFiltersBtn").textContent = t("resetFilters");
+  el("emptyOpenFilterBtn").textContent = t("viewFiltered");
+  el("jumpUserBtn").textContent = t("jumpUser");
+  el("jumpSystemBtn").textContent = t("jumpSystem");
+  el("filterDrawerTitle").textContent = t("drawerTitle");
+  el("clearAllFilteredBtn").textContent = t("restoreAll");
+  el("closeFilterDrawerBtn").setAttribute("aria-label", t("closeDrawerAria"));
+  el("ctxLaunchLabel").textContent = t("ctxLaunch");
+  el("ctxOpenLocationLabel").textContent = t("ctxOpenLocation");
+  el("categoryLegend").textContent = t("categoryLegend");
+  el("ctxAddFilterLabel").textContent = t("ctxAddFilter");
+  select(state.selected);
+}
 function toast(message, undo) {
   const box = make("div", "toast", message);
   if (undo) {
-    const b = make("button", "", "撤销");
+    const b = make("button", "", t("undo"));
     b.onclick = () => {
       undo();
       box.remove();
@@ -125,9 +271,9 @@ function select(id) {
   footer.disabled = !id;
   footer.textContent = id
     ? fav(id)
-      ? "取消收藏"
-      : "加入收藏"
-    : "选择应用以收藏";
+      ? t("ctxRemoveFavorite")
+      : t("ctxAddFavorite")
+    : t("ctxSelectFavorite");
 }
 function place(node, x, y) {
   const bounds = node.getBoundingClientRect();
@@ -138,17 +284,19 @@ function menu(app, x, y) {
   select(app.id);
   state.context = app.id;
   el("contextAppName").textContent = app.name;
-  el("contextAppMeta").textContent = source(app) + " · " + category(app);
+  el("contextAppMeta").textContent = source(app) + " · " + categoryLabel(category(app));
   el("contextAppPath").textContent = app.path || "";
-  el("ctxFavoriteLabel").textContent = fav(app.id) ? "取消收藏" : "加入收藏";
+  el("ctxFavoriteLabel").textContent = fav(app.id) ? t("ctxRemoveFavorite") : t("ctxAddFavorite");
   const manual = Object.hasOwn(state.prefs.categories, app.id);
-  const choices = ["auto", ...categories.slice(1)].map((value) => {
+  const choices = ["auto", ...state.categories].map((value) => {
     const automatic = value === "auto";
     const selected = automatic ? !manual : manual && category(app) === value;
     const button = make(
       "button",
       automatic ? "auto-choice" : "",
-      automatic ? `自动 · ${app.suggestedCategory || "未分类"}` : value,
+      automatic
+        ? t("autoCategory", categoryLabel(app.suggestedCategory || state.defaultCategory))
+        : categoryLabel(value),
     );
     button.type = "button";
     button.setAttribute("aria-pressed", String(selected));
@@ -161,8 +309,8 @@ function menu(app, x, y) {
   el("categoryChoices").replaceChildren(...choices);
   el("ctxOpenLocationBtn").disabled = !app.canLocate;
   el("ctxOpenLocationBtn").title = app.canLocate
-    ? "打开应用安装位置"
-    : "Windows 未提供可打开的安装位置";
+    ? t("ctxOpenLocationTitle")
+    : t("ctxNoLocationTitle");
   el("contextMenu").hidden = false;
   place(el("contextMenu"), x, y);
 }
@@ -175,7 +323,7 @@ function card(app, compact) {
   const label = nameLabel(app);
   if (compact) {
     const d = make("div");
-    d.append(label, make("small", "", category(app)));
+    d.append(label, make("small", "", categoryLabel(category(app))));
     c.append(d);
   } else {
     c.append(label);
@@ -201,8 +349,8 @@ function paintTabs() {
       b.setAttribute("aria-pressed", String(b.dataset.scope === state.scope)),
     );
   el("categoryTabs").replaceChildren(
-    ...categories.map((cat, i) => {
-      const b = make("button", "", cat);
+    ...allCategories().map((cat, i) => {
+      const b = make("button", "", categoryLabel(cat));
       b.setAttribute("aria-pressed", String(state.category === cat));
       b.append(
         make(
@@ -220,20 +368,24 @@ function paintTabs() {
   );
 }
 function renderBrowse(found) {
-  const top = scopeApps()
-    .filter((a) => uses(a) > 0)
-    .sort((a, b) => uses(b) - uses(a))
-    .slice(0, FREQUENT_LIMIT);
+  const limit = Math.max(0, state.frequentLimit);
+  const top = limit
+    ? scopeApps()
+        .filter((a) => uses(a) > 0)
+        .sort((a, b) => uses(b) - uses(a))
+        .slice(0, limit)
+    : [];
   el("frequentBarSection").hidden = !(
+    limit > 0 &&
     state.scope === "all" &&
-    state.category === categories[0] &&
+    state.category === ALL_CATEGORY &&
     top.length
   );
-  el("frequentBarCount").textContent = `${top.length} / ${FREQUENT_LIMIT}`;
+  el("frequentBarCount").textContent = `${top.length} / ${limit}`;
   el("frequentBarGrid").replaceChildren(...top.map((a) => card(a, true)));
   for (const [kind, prefix, title, jump] of [
-    ["user", "userInstalled", "已安装应用", "jumpUserBtn"],
-    ["system", "systemInstalled", "Windows 自带", "jumpSystemBtn"],
+    ["user", "userInstalled", t("userGroup"), "jumpUserBtn"],
+    ["system", "systemInstalled", t("systemGroup"), "jumpSystemBtn"],
   ]) {
     const items = found.filter((a) => a.system === (kind === "system"));
     el(prefix + "Section").hidden = !items.length;
@@ -256,10 +408,10 @@ function paintStatus() {
   const scanning = el("refreshAppsBtn").disabled && !state.apps.length;
   el("emptyState").hidden = !!resultCount || scanning || waitingForResults;
   el("statusSummary").textContent = scanning
-    ? "正在读取应用…"
+    ? t("scanning")
     : waitingForResults
-      ? "正在搜索…"
-      : `${resultCount} 个应用`;
+      ? t("searching")
+      : t("appCount", resultCount);
 }
 function paintFiltered() {
   const filtered = state.apps.filter((a) => hidden(a.id));
@@ -272,16 +424,16 @@ function paintFiltered() {
       ? filtered.map((a) => {
           const row = make("div", "restoreRow"),
             info = make("div"),
-            b = make("button", "restore", "移出过滤");
+            b = make("button", "restore", t("restoreOne"));
           info.append(
             make("strong", "", a.name),
-            make("small", "", source(a) + " · " + category(a)),
+            make("small", "", source(a) + " · " + categoryLabel(category(a))),
           );
           b.onclick = () => send("restore", { id: a.id });
           row.append(icon(a), info, b);
           return row;
         })
-      : [make("small", "", "当前没有被过滤的应用")]),
+      : [make("small", "", t("noFiltered"))]),
   );
 }
 function paintResults() {
@@ -328,7 +480,7 @@ function clearSearch() {
 }
 function reset() {
   state.scope = "all";
-  state.category = categories[0];
+  state.category = ALL_CATEGORY;
   el("searchInput").value = "";
   state.selected = null;
   paintTabs();
@@ -352,6 +504,34 @@ function drawer(open, returnFocus = true) {
 }
 window.workbenchEvent = (type, data) => {
   switch (type) {
+    case "config":
+      if (data?.lang === "zh" || data?.lang === "en") {
+        state.lang = data.lang;
+      }
+      if (Array.isArray(data?.categories) && data.categories.length) {
+        state.categories = data.categories;
+      }
+      if (typeof data?.defaultCategory === "string" && data.defaultCategory) {
+        state.defaultCategory = data.defaultCategory;
+      }
+      if (Number.isInteger(data?.frequentLimit) && data.frequentLimit >= 0 && data.frequentLimit <= 21) {
+        state.frequentLimit = data.frequentLimit;
+      }
+      if (Number.isInteger(data?.gridColumns) && data.gridColumns >= 4 && data.gridColumns <= 10) {
+        state.gridColumns = data.gridColumns;
+        document.documentElement.style.setProperty("--grid-cols", String(state.gridColumns));
+      }
+      if (
+        state.category !== ALL_CATEGORY &&
+        !state.categories.includes(state.category)
+      ) {
+        state.category = ALL_CATEGORY;
+      }
+      applyLocale();
+      paintTabs();
+      paintResults();
+      paintFiltered();
+      break;
     case "catalog":
       state.apps = data;
       closeMenu();

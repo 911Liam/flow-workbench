@@ -12,6 +12,7 @@
   },
   "workbench": {
     "language": "auto",
+    "theme": "auto",
     "showInboxApps": true,
     "hideOnLaunch": true,
     "hideOnBlur": true,

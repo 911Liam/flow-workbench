@@ -20,7 +20,7 @@ pub fn suggest(
     for (layer, _) in &ordered_layers {
         for rule in *layer {
             if rule.names.iter().any(|label| label == &name) {
-                return rule.category.clone();
+                return resolve_valid_category(rules, &rule.category);
             }
         }
     }
@@ -40,7 +40,7 @@ pub fn suggest(
         }
     }
     if let Some((_, _, category)) = longest_prefix {
-        return category.to_string();
+        return resolve_valid_category(rules, category);
     }
 
     // 3. Install path substring match.
@@ -50,7 +50,7 @@ pub fn suggest(
             .iter()
             .any(|part| !part.is_empty() && path.contains(part.as_str()))
     }) {
-        return category;
+        return resolve_valid_category(rules, &category);
     }
 
     // 4. Name keyword substring match.
@@ -59,7 +59,7 @@ pub fn suggest(
             .iter()
             .any(|kw| !kw.is_empty() && name.contains(kw.as_str()))
     }) {
-        return category;
+        return resolve_valid_category(rules, &category);
     }
 
     // 5. Package family match.
@@ -73,13 +73,26 @@ pub fn suggest(
         if let Some(category) = find_first(&ordered_layers, |rule| {
             rule.packages.iter().any(|pkg| pkg == &family)
         }) {
-            return category;
+            return resolve_valid_category(rules, &category);
         }
     }
 
     // 6. Inbox fallback or default category.
-    if inbox {
+    let resolved = if inbox {
         rules.inbox_fallback_category.clone()
+    } else {
+        rules.default_category.clone()
+    };
+    if rules.categories.iter().any(|c| c == &resolved) {
+        resolved
+    } else {
+        rules.default_category.clone()
+    }
+}
+
+fn resolve_valid_category(rules: &CompiledRules, category: &str) -> String {
+    if rules.categories.iter().any(|c| c == category) {
+        category.to_string()
     } else {
         rules.default_category.clone()
     }
@@ -143,5 +156,19 @@ mod tests {
         assert_eq!(suggest(&rules, "微信", "", "", false), "办公");
         assert_eq!(suggest(&rules, "微信输入法", "", "", false), "系统工具");
         assert_eq!(suggest(&rules, "微信开发者工具", "", "", false), "开发");
+    }
+
+    #[test]
+    fn suggests_default_category_when_builtin_categories_are_deleted() {
+        let rules = CompiledRules::from_user_json(
+            r#"{
+                "categories": ["测试", "未分类"]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(suggest(&rules, "微信", "", "", false), "未分类");
+        assert_eq!(suggest(&rules, "Visual Studio Code", "", "", false), "未分类");
+        assert_eq!(suggest(&rules, "Settings", "", "", true), "未分类");
     }
 }

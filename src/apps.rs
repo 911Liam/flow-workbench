@@ -2,18 +2,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
-use windows::core::{w, Interface, Result, HSTRING, PWSTR};
+use std::os::windows::ffi::OsStrExt;
+use windows::core::{w, Interface, Result, HSTRING, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
-    HWND, PROPERTYKEY,
+    HWND, POINT, PROPERTYKEY,
 };
 use windows::Win32::Storage::EnhancedStorage::{
     PKEY_AppUserModel_ID, PKEY_Link_Arguments, PKEY_Link_TargetParsingPath,
 };
 use windows::Win32::Storage::FileSystem::MoveFileW;
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
@@ -21,14 +24,18 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    FOLDERID_AppsFolder, FOLDERID_Desktop, FOLDERID_PublicDesktop, ILCombine, IShellFolder,
-    IShellItem, IShellItem2, SHCreateItemFromIDList, SHCreateItemFromParsingName,
-    SHGetDesktopFolder, SHGetIDListFromObject, SHGetKnownFolderIDList, SHGetKnownFolderPath,
-    ShellExecuteExW, KNOWN_FOLDER_FLAG, SEE_MASK_FLAG_NO_UI, SEE_MASK_IDLIST, SHCONTF_FOLDERS,
-    SHCONTF_NONFOLDERS, SHELLEXECUTEINFOW, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
-    SIGDN_NORMALDISPLAY,
+    BHID_SFUIObject, FOLDERID_AppsFolder, FOLDERID_Desktop, FOLDERID_PublicDesktop, IContextMenu,
+    ILCombine, IShellFolder, IShellItem, IShellItem2, SHCreateItemFromIDList,
+    SHCreateItemFromParsingName, SHGetDesktopFolder, SHGetIDListFromObject,
+    SHGetKnownFolderIDList, SHGetKnownFolderPath, ShellExecuteExW, CMF_NORMAL,
+    CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, KNOWN_FOLDER_FLAG,
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_IDLIST, SEE_MASK_UNICODE, SHCONTF_FOLDERS, SHCONTF_NONFOLDERS,
+    SHELLEXECUTEINFOW, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreatePopupMenu, DestroyMenu, TrackPopupMenuEx, HMENU, SW_SHOWNORMAL, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON,
+};
 
 use crate::catalog_filter::{
     is_application_target, keep_after_dedupe, path_is_within_dir, pe_subsystem, should_hide,
@@ -63,9 +70,142 @@ impl App {
         };
         unsafe { ShellExecuteExW(&mut info) }
     }
+
+    pub fn launch_as_admin(&self, owner: HWND) -> Result<()> {
+        let location = Path::new(&self.location);
+        if location.is_absolute() && location.exists() {
+            let file: Vec<u16> = location.as_os_str().encode_wide().chain([0]).collect();
+            let dir: Option<Vec<u16>> = self
+                .directory
+                .as_ref()
+                .map(|dir| dir.as_os_str().encode_wide().chain([0]).collect());
+            let mut info = SHELLEXECUTEINFOW {
+                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_FLAG_NO_UI,
+                hwnd: owner,
+                lpVerb: w!("runas"),
+                lpFile: PCWSTR(file.as_ptr()),
+                lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            return unsafe { ShellExecuteExW(&mut info) };
+        }
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI,
+            hwnd: owner,
+            lpVerb: w!("runas"),
+            lpIDList: self.path.0.cast(),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        unsafe { ShellExecuteExW(&mut info) }
+    }
+
+    pub fn show_native_context_menu(&self, owner: HWND, screen_x: i32, screen_y: i32) -> Result<()> {
+        struct MenuGuard(HMENU);
+        impl Drop for MenuGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyMenu(self.0);
+                }
+            }
+        }
+        unsafe {
+            let item: IShellItem = SHCreateItemFromIDList(self.path.0)?;
+            let context_menu: IContextMenu = item.BindToHandler(None, &BHID_SFUIObject)?;
+            let menu = MenuGuard(CreatePopupMenu()?);
+            context_menu
+                .QueryContextMenu(menu.0, 0, 1, 0x7FFF, CMF_NORMAL)
+                .ok()?;
+            let cmd = TrackPopupMenuEx(
+                menu.0,
+                (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN).0,
+                screen_x,
+                screen_y,
+                owner,
+                None,
+            );
+            if cmd.0 > 0 {
+                let verb = (cmd.0 as u32 - 1) as usize;
+                let info = CMINVOKECOMMANDINFOEX {
+                    cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                    fMask: SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+                    hwnd: owner,
+                    lpVerb: PCSTR(verb as *const u8),
+                    lpVerbW: PCWSTR(verb as *const u16),
+                    nShow: SW_SHOWNORMAL.0,
+                    ptInvoke: POINT {
+                        x: screen_x,
+                        y: screen_y,
+                    },
+                    ..Default::default()
+                };
+                context_menu.InvokeCommand((&info as *const CMINVOKECOMMANDINFOEX).cast::<CMINVOKECOMMANDINFO>())?;
+            }
+            Ok(())
+        }
+    }
 }
 
 struct ItemIdList(*mut ITEMIDLIST);
+
+const MAX_PIDL_BYTES: usize = 64 * 1024;
+
+fn is_valid_pidl_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 2 || bytes.len() > MAX_PIDL_BYTES {
+        return false;
+    }
+    let mut offset = 0usize;
+    while offset + 2 <= bytes.len() {
+        let cb = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]) as usize;
+        if cb == 0 {
+            return offset + 2 == bytes.len();
+        }
+        if cb < 2 || offset + cb > bytes.len() {
+            return false;
+        }
+        offset += cb;
+    }
+    false
+}
+
+impl ItemIdList {
+    unsafe fn to_bytes(&self) -> Option<Vec<u8>> {
+        if self.0.is_null() {
+            return None;
+        }
+        let ptr = self.0.cast::<u8>();
+        let mut offset = 0usize;
+        while offset + 2 <= MAX_PIDL_BYTES {
+            let cb = u16::from_le_bytes([*ptr.add(offset), *ptr.add(offset + 1)]) as usize;
+            if cb == 0 {
+                let total = offset + 2;
+                return Some(std::slice::from_raw_parts(ptr, total).to_vec());
+            }
+            if cb < 2 || offset + cb > MAX_PIDL_BYTES {
+                return None;
+            }
+            offset += cb;
+        }
+        None
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if !is_valid_pidl_bytes(bytes) {
+            return None;
+        }
+        unsafe {
+            let mem = CoTaskMemAlloc(bytes.len());
+            if mem.is_null() {
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mem.cast::<u8>(), bytes.len());
+            Some(Self(mem.cast()))
+        }
+    }
+}
 
 // An absolute PIDL owns Shell-allocated bytes, not an apartment-bound COM interface.
 unsafe impl Send for ItemIdList {}
@@ -611,6 +751,7 @@ pub struct Preferences {
     pub categories: BTreeMap<String, String>,
     pub launches: BTreeMap<String, u32>,
     pub hidden: BTreeSet<String>,
+    pub history: Vec<String>,
 }
 
 pub fn load_preferences(path: &Path) -> io::Result<(Preferences, Option<PathBuf>)> {
@@ -656,6 +797,109 @@ pub fn save_preferences(path: &Path, preferences: &Preferences) -> io::Result<()
     fs::create_dir_all(parent)?;
     let temporary = path.with_extension("tmp");
     fs::write(&temporary, serde_json::to_vec(preferences)?)?;
+    fs::rename(temporary, path)
+}
+
+const CATALOG_CACHE_VERSION: u32 = 1;
+static CACHE_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Deserialize, Serialize)]
+pub struct CatalogCache {
+    pub version: u32,
+    pub rules_signature: String,
+    pub apps: Vec<CachedApp>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct CachedApp {
+    pub id: String,
+    pub name: String,
+    pub location: String,
+    pub icon: Option<String>,
+    pub directory: Option<PathBuf>,
+    pub is_inbox: bool,
+    pub suggested_category: String,
+    pub pidl: String,
+}
+
+pub fn rules_signature(rules_path: &Path) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mix = |hash: &mut u64, bytes: &[u8]| {
+        for &byte in bytes {
+            *hash ^= byte as u64;
+            *hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&mut hash, env!("CARGO_PKG_VERSION").as_bytes());
+    match fs::read(rules_path) {
+        Ok(bytes) => {
+            mix(&mut hash, b"file:");
+            mix(&mut hash, &bytes);
+        }
+        Err(_) => {
+            mix(&mut hash, b"builtin");
+        }
+    }
+    format!("{hash:016x}")
+}
+
+pub fn build_catalog_cache(rules_signature: String, apps: &[App]) -> CatalogCache {
+    let cached = apps
+        .iter()
+        .filter_map(|app| {
+            let pidl_bytes = unsafe { app.path.to_bytes() }?;
+            Some(CachedApp {
+                id: app.id.clone(),
+                name: app.name.clone(),
+                location: app.location.clone(),
+                icon: app.icon.clone(),
+                directory: app.directory.clone(),
+                is_inbox: app.is_inbox,
+                suggested_category: app.suggested_category.clone(),
+                pidl: STANDARD.encode(pidl_bytes),
+            })
+        })
+        .collect();
+    CatalogCache {
+        version: CATALOG_CACHE_VERSION,
+        rules_signature,
+        apps: cached,
+    }
+}
+
+pub fn load_catalog_cache(path: &Path, expected_rules_signature: &str) -> Option<Vec<App>> {
+    let contents = fs::read(path).ok()?;
+    let cache: CatalogCache = serde_json::from_slice(&contents).ok()?;
+    if cache.version != CATALOG_CACHE_VERSION || cache.rules_signature != expected_rules_signature {
+        return None;
+    }
+    let mut apps = Vec::with_capacity(cache.apps.len());
+    for entry in cache.apps {
+        let pidl_bytes = STANDARD.decode(entry.pidl.as_bytes()).ok()?;
+        let pidl = ItemIdList::from_bytes(&pidl_bytes)?;
+        apps.push(App {
+            search: SearchIndex::new(&entry.name),
+            name: entry.name,
+            id: entry.id,
+            location: entry.location,
+            icon: entry.icon,
+            directory: entry.directory,
+            is_inbox: entry.is_inbox,
+            suggested_category: entry.suggested_category,
+            path: pidl,
+        });
+    }
+    (!apps.is_empty()).then_some(apps)
+}
+
+pub fn save_catalog_cache(path: &Path, cache: &CatalogCache) -> io::Result<()> {
+    let _guard = CACHE_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let parent = path.parent().expect("catalog cache file has a parent folder");
+    fs::create_dir_all(parent)?;
+    let temporary = path.with_extension("tmp");
+    fs::write(&temporary, serde_json::to_vec(cache)?)?;
     fs::rename(temporary, path)
 }
 
@@ -717,5 +961,70 @@ mod tests {
         assert!(is_excluded_path(r"D:\Program Files\Noise\sub\tool.exe", &excluded));
         assert!(is_excluded_path(r"d:/program files/noise/", &excluded));
         assert!(!is_excluded_path(r"D:\Program Files\NoiseTools\app.exe", &excluded));
+    }
+
+    #[test]
+    fn validates_and_round_trips_pidl_bytes() {
+        let valid_single = [4u8, 0, 0xaa, 0xbb, 0, 0];
+        let pidl = ItemIdList::from_bytes(&valid_single).expect("valid single-segment PIDL");
+        assert_eq!(unsafe { pidl.to_bytes() }.as_deref(), Some(&valid_single[..]));
+
+        let valid_multi = [4u8, 0, 0x11, 0x22, 6, 0, 0x33, 0x44, 0x55, 0x66, 0, 0];
+        let multi = ItemIdList::from_bytes(&valid_multi).expect("valid multi-segment PIDL");
+        assert_eq!(unsafe { multi.to_bytes() }.as_deref(), Some(&valid_multi[..]));
+
+        assert!(ItemIdList::from_bytes(&[]).is_none());
+        assert!(ItemIdList::from_bytes(&[1, 0, 0, 0]).is_none());
+        assert!(ItemIdList::from_bytes(&[4, 0, 0xaa, 0xbb]).is_none());
+        assert!(ItemIdList::from_bytes(&[6, 0, 0xaa, 0xbb]).is_none());
+        assert!(ItemIdList::from_bytes(&[4, 0, 0xaa, 0xbb, 0, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn round_trips_catalog_cache_and_invalidates_on_rule_change() -> io::Result<()> {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "flow-catalog-cache-{}-{timestamp}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir)?;
+        let cache_path = dir.join("catalog-cache.json");
+
+        let pidl = ItemIdList::from_bytes(&[4, 0, 0x12, 0x34, 0, 0]).unwrap();
+        let app = App {
+            name: "Visual Studio Code".into(),
+            search: SearchIndex::new("Visual Studio Code"),
+            id: "vscode-id".into(),
+            location: r"C:\Apps\Code.exe".into(),
+            icon: Some("data:image/png;base64,AAAA".into()),
+            directory: Some(PathBuf::from(r"C:\Apps")),
+            is_inbox: false,
+            suggested_category: "开发".into(),
+            path: pidl,
+        };
+        let snapshot = build_catalog_cache("sig-1".into(), &[app]);
+        save_catalog_cache(&cache_path, &snapshot)?;
+
+        let loaded = load_catalog_cache(&cache_path, "sig-1").expect("cache should load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "vscode-id");
+        assert_eq!(loaded[0].name, "Visual Studio Code");
+        assert_eq!(loaded[0].location, r"C:\Apps\Code.exe");
+        assert_eq!(loaded[0].icon.as_deref(), Some("data:image/png;base64,AAAA"));
+        assert_eq!(loaded[0].directory.as_deref(), Some(Path::new(r"C:\Apps")));
+        assert!(!loaded[0].is_inbox);
+        assert_eq!(loaded[0].suggested_category, "开发");
+        assert_eq!(loaded[0].search.name, "visual studio code");
+
+        assert!(load_catalog_cache(&cache_path, "sig-2").is_none());
+
+        fs::write(&cache_path, b"{corrupt")?;
+        assert!(load_catalog_cache(&cache_path, "sig-1").is_none());
+
+        fs::remove_file(cache_path)?;
+        fs::remove_dir(dir)
     }
 }

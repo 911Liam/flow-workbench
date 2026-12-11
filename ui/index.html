@@ -92,6 +92,10 @@
                 />
               </svg>
             </button>
+            <div id="historyPopover" hidden role="listbox" aria-label="搜索历史">
+              <div id="historyHeader">搜索历史</div>
+              <div id="historyList"></div>
+            </div>
           </div>
 
           <button id="refreshAppsBtn" type="button" title="刷新应用列表">
@@ -137,7 +141,49 @@
 
           <div></div>
 
-          <div id="categoryTabs"></div>
+          <div id="categoryBar">
+            <button
+              id="categoryPrevBtn"
+              type="button"
+              hidden
+              aria-label="向左滚动分类"
+              title="向左滚动分类"
+            >
+              <svg
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.2"
+                viewBox="0 0 24 24"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M15 19l-7-7 7-7"
+                />
+              </svg>
+            </button>
+            <div id="categoryTabs"></div>
+            <button
+              id="categoryNextBtn"
+              type="button"
+              hidden
+              aria-label="向右滚动分类"
+              title="向右滚动分类"
+            >
+              <svg
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.2"
+                viewBox="0 0 24 24"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M9 5l7 7-7 7"
+                />
+              </svg>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -236,9 +282,12 @@
         </div>
 
         <div>
-          <button id="footerFavoriteBtn" type="button">选择应用以收藏</button>
+          <span id="footerHint">右键更多操作 · Ctrl+I 设置 · Esc 收起</span>
+          <button id="footerFavoriteBtn" hidden type="button">加入收藏</button>
         </div>
       </footer>
+
+      <div id="drawerBackdrop" hidden aria-hidden="true"></div>
 
       <aside hidden id="filterDrawer">
         <div>
@@ -332,8 +381,6 @@
         </svg>
         <span id="ctxFavoriteLabel">加入收藏</span>
       </button>
-
-      <div></div>
 
       <fieldset id="categoryAction">
         <legend id="categoryLegend">移动到分类</legend>

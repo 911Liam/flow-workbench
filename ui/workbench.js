@@ -65,6 +65,11 @@ const STRINGS = {
     appCount: (n) => `${n} 个应用`,
     restoreOne: "移出过滤",
     noFiltered: "当前没有被过滤的应用",
+    scrollCategoriesLeft: "向左滚动分类",
+    scrollCategoriesRight: "向右滚动分类",
+    historyTitle: "搜索历史",
+    historyEmpty: "暂无搜索历史",
+    footerHint: "右键更多操作 · Ctrl+I 设置 · Esc 收起",
   },
   en: {
     pageTitle: "App Workbench",
@@ -109,19 +114,39 @@ const STRINGS = {
     appCount: (n) => (n === 1 ? "1 app" : `${n} apps`),
     restoreOne: "Restore",
     noFiltered: "No hidden apps",
+    scrollCategoriesLeft: "Scroll categories left",
+    scrollCategoriesRight: "Scroll categories right",
+    historyTitle: "Search History",
+    historyEmpty: "No search history yet",
+    footerHint: "Right-click for menu · Ctrl+I Settings · Esc Hide",
   },
+};
+const DEFAULT_HOTKEYS = {
+  openHistory: { ctrl: true, shift: false, alt: false, meta: false, key: "h" },
+  cycleHistoryUp: { ctrl: false, shift: false, alt: true, meta: false, key: "ArrowUp" },
+  cycleHistoryDown: { ctrl: false, shift: false, alt: true, meta: false, key: "ArrowDown" },
+  openContextMenu: { ctrl: true, shift: false, alt: false, meta: false, key: "o" },
+  settingWindow: { ctrl: true, shift: false, alt: false, meta: false, key: "i" },
+  selectPrevPage: { ctrl: false, shift: false, alt: false, meta: false, key: "PageUp" },
+  selectNextPage: { ctrl: false, shift: false, alt: false, meta: false, key: "PageDown" },
+  openResult: null,
 };
 const state = {
   apps: [],
   lang: "zh",
+  theme: "auto",
   categories: [...DEFAULT_CATEGORIES],
   defaultCategory: "未分类",
   frequentLimit: 7,
   gridColumns: 7,
-  prefs: { favorites: [], hidden: [], launches: {}, categories: {} },
+  prefs: { favorites: [], hidden: [], launches: {}, categories: {}, history: [] },
+  hotkeys: { ...DEFAULT_HOTKEYS },
+  historyIndex: -1,
+  historyDraft: "",
   scope: "all",
   category: ALL_CATEGORY,
   selected: null,
+  hovered: null,
   context: null,
   query: "",
   matches: new Map(),
@@ -140,8 +165,11 @@ const categoryLabel = (cat) => {
 const allCategories = () => [ALL_CATEGORY, ...state.categories];
 const fav = (id) => state.prefs.favorites.includes(id),
   hidden = (id) => state.prefs.hidden.includes(id);
-const category = (a) =>
-    state.prefs.categories[a.id] ?? a.suggestedCategory ?? state.defaultCategory,
+const category = (a) => {
+    const raw =
+      state.prefs.categories[a.id] ?? a.suggestedCategory ?? state.defaultCategory;
+    return state.categories.includes(raw) ? raw : state.defaultCategory;
+  },
   uses = (a) => state.prefs.launches[a.id] || 0;
 const source = (a) => (a.system ? t("systemGroup") : t("userGroup"));
 const make = (tag, cls, text) => {
@@ -169,6 +197,13 @@ function visible() {
     );
   else if (state.scope === "frequent") apps.sort((a, b) => uses(b) - uses(a));
   return apps;
+}
+function applyTheme() {
+  if (state.theme === "dark" || state.theme === "light") {
+    document.documentElement.dataset.theme = state.theme;
+  } else {
+    delete document.documentElement.dataset.theme;
+  }
 }
 function applyLocale() {
   document.documentElement.lang = state.lang === "en" ? "en" : "zh-CN";
@@ -200,9 +235,20 @@ function applyLocale() {
   el("ctxOpenLocationLabel").textContent = t("ctxOpenLocation");
   el("categoryLegend").textContent = t("categoryLegend");
   el("ctxAddFilterLabel").textContent = t("ctxAddFilter");
+  el("categoryPrevBtn").setAttribute("aria-label", t("scrollCategoriesLeft"));
+  el("categoryPrevBtn").title = t("scrollCategoriesLeft");
+  el("categoryNextBtn").setAttribute("aria-label", t("scrollCategoriesRight"));
+  el("categoryNextBtn").title = t("scrollCategoriesRight");
+  el("historyPopover").setAttribute("aria-label", t("historyTitle"));
+  el("historyHeader").textContent = t("historyTitle");
   select(state.selected);
+  updateFooter();
 }
 function toast(message, undo) {
+  const container = el("toastContainer");
+  while (container.children.length >= 3) {
+    container.firstElementChild.remove();
+  }
   const box = make("div", "toast", message);
   if (undo) {
     const b = make("button", "", t("undo"));
@@ -212,7 +258,7 @@ function toast(message, undo) {
     };
     box.append(b);
   }
-  el("toastContainer").append(box);
+  container.append(box);
   setTimeout(() => box.remove(), 3500);
 }
 function icon(app) {
@@ -240,21 +286,50 @@ function updateIcons(batch) {
     if (app) node.replaceWith(icon(app));
   });
 }
-function nameLabel(app) {
-  const label = make("span", "name");
-  const hits = new Set(state.matches.get(app.id)?.hits || []);
+function highlightedText(text, hitList) {
+  const fragment = document.createDocumentFragment();
+  const hits = new Set(hitList || []);
   let run = null,
     marked = null;
-  Array.from(app.name).forEach((ch, i) => {
+  Array.from(text).forEach((ch, i) => {
     const next = hits.has(i);
     if (next !== marked) {
       run = make(next ? "mark" : "span");
-      label.append(run);
+      fragment.append(run);
       marked = next;
     }
     run.append(ch);
   });
+  return fragment;
+}
+function nameLabel(app) {
+  const label = make("span", "name");
+  label.append(highlightedText(app.name, state.matches.get(app.id)?.hits));
   return label;
+}
+function updateFooter() {
+  const hint = el("footerHint");
+  const previewId = state.hovered ?? state.selected;
+  const app = previewId ? state.apps.find((a) => a.id === previewId) : null;
+  if (app) {
+    hint.textContent = `${app.name} · ${categoryLabel(category(app))}`;
+    hint.title = app.path ? `${app.name}\n${app.path}` : app.name;
+    hint.classList.add("preview");
+  } else {
+    hint.textContent = t("footerHint");
+    hint.title = "";
+    hint.classList.remove("preview");
+  }
+  const footer = el("footerFavoriteBtn");
+  footer.hidden = !state.selected;
+  footer.disabled = !state.selected;
+  if (state.selected) {
+    const isFav = fav(state.selected);
+    footer.textContent = isFav ? `★ ${t("ctxRemoveFavorite")}` : `☆ ${t("ctxAddFavorite")}`;
+    footer.classList.toggle("favorited", isFav);
+  } else {
+    footer.classList.remove("favorited");
+  }
 }
 function select(id) {
   const previous = state.selected;
@@ -267,38 +342,53 @@ function select(id) {
       c.setAttribute("aria-pressed", String(on));
     });
   }
-  const footer = el("footerFavoriteBtn");
-  footer.disabled = !id;
-  footer.textContent = id
-    ? fav(id)
-      ? t("ctxRemoveFavorite")
-      : t("ctxAddFavorite")
-    : t("ctxSelectFavorite");
+  updateFooter();
 }
 function place(node, x, y) {
   const bounds = node.getBoundingClientRect();
-  node.style.left = `${Math.max(4, Math.min(x, innerWidth - bounds.width - 6))}px`;
-  node.style.top = `${Math.max(4, Math.min(y, innerHeight - bounds.height - 6))}px`;
+  const frame = el("workbenchWindow").getBoundingClientRect();
+  const minX = Math.max(4, frame.left + 6);
+  const maxX = Math.max(minX, Math.min(innerWidth, frame.right) - bounds.width - 6);
+  const minY = Math.max(4, frame.top + 6);
+  const maxY = Math.max(minY, Math.min(innerHeight, frame.bottom) - bounds.height - 6);
+  node.style.left = `${Math.max(minX, Math.min(x, maxX))}px`;
+  node.style.top = `${Math.max(minY, Math.min(y, maxY))}px`;
+}
+function setContext(id) {
+  state.context = id;
+  document.querySelectorAll(".card.context-open").forEach((c) => {
+    c.classList.remove("context-open");
+  });
+  if (id) {
+    document
+      .querySelectorAll(`.card[data-id="${CSS.escape(id)}"]`)
+      .forEach((c) => c.classList.add("context-open"));
+  }
 }
 function menu(app, x, y) {
-  select(app.id);
-  state.context = app.id;
+  closeHistoryPopover();
+  setContext(app.id);
   el("contextAppName").textContent = app.name;
   el("contextAppMeta").textContent = source(app) + " · " + categoryLabel(category(app));
   el("contextAppPath").textContent = app.path || "";
   el("ctxFavoriteLabel").textContent = fav(app.id) ? t("ctxRemoveFavorite") : t("ctxAddFavorite");
   const manual = Object.hasOwn(state.prefs.categories, app.id);
+  const suggested = state.categories.includes(app.suggestedCategory)
+    ? app.suggestedCategory
+    : state.defaultCategory;
   const choices = ["auto", ...state.categories].map((value) => {
     const automatic = value === "auto";
     const selected = automatic ? !manual : manual && category(app) === value;
+    const label = automatic
+      ? t("autoCategory", categoryLabel(suggested))
+      : categoryLabel(value);
     const button = make(
       "button",
       automatic ? "auto-choice" : "",
-      automatic
-        ? t("autoCategory", categoryLabel(app.suggestedCategory || state.defaultCategory))
-        : categoryLabel(value),
+      label,
     );
     button.type = "button";
+    button.title = label;
     button.setAttribute("aria-pressed", String(selected));
     button.onclick = () => {
       send("category", { id: app.id, category: value });
@@ -317,6 +407,7 @@ function menu(app, x, y) {
 function card(app, compact) {
   const c = make("button", compact ? "card compact" : "card");
   c.dataset.id = app.id;
+  c.title = app.name;
   c.setAttribute("aria-label", app.name);
   c.setAttribute("aria-pressed", "false");
   c.append(icon(app));
@@ -327,9 +418,28 @@ function card(app, compact) {
     c.append(d);
   } else {
     c.append(label);
+    const match = state.query ? state.matches.get(app.id) : null;
+    if (match?.categoryMatch) {
+      const badge = make("small", "matchCategory");
+      const hits = match.categoryHits?.length
+        ? match.categoryHits
+        : Array.from(match.categoryMatch, (_, i) => i);
+      badge.append(highlightedText(match.categoryMatch, hits));
+      c.append(badge);
+    }
     if (fav(app.id)) c.append(make("span", "favoriteMark", "★"));
   }
   c.onfocus = () => select(app.id);
+  c.onmouseenter = () => {
+    state.hovered = app.id;
+    updateFooter();
+  };
+  c.onmouseleave = () => {
+    if (state.hovered === app.id) {
+      state.hovered = null;
+      updateFooter();
+    }
+  };
   c.onclick = (event) => {
     if (event.detail > 1) return;
     select(app.id);
@@ -341,6 +451,77 @@ function card(app, compact) {
   };
   return c;
 }
+function updateGridLayout() {
+  const area = el("gridScrollArea");
+  if (!area) return;
+  const style = getComputedStyle(area);
+  const padX =
+    (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+  const available = Math.max(0, area.clientWidth - padX);
+  const preferred = state.gridColumns;
+  if (!available) {
+    document.documentElement.style.setProperty("--grid-cols", String(preferred));
+    document.documentElement.style.setProperty("--frequent-cols", String(preferred));
+    area.classList.toggle("dense-grid", preferred >= 9);
+    return;
+  }
+  const densePref = preferred >= 9;
+  const gap = densePref ? 8 : 10;
+  const minCard = densePref ? 88 : 96;
+  const maxCols = Math.max(3, Math.floor((available + gap) / (minCard + gap)));
+  const cols = Math.min(preferred, maxCols);
+  const cardWidth = (available - gap * (cols - 1)) / cols;
+  const dense = cols >= 9 || cardWidth < 108;
+
+  const freqAvailable = Math.max(0, available - 28);
+  const maxFreqCols = Math.max(2, Math.floor((freqAvailable + 8) / (128 + 8)));
+  const freqCols = Math.min(preferred, maxFreqCols);
+
+  const root = document.documentElement;
+  root.style.setProperty("--grid-cols", String(cols));
+  root.style.setProperty("--frequent-cols", String(freqCols));
+  area.classList.toggle("dense-grid", dense);
+}
+function updateCategoryScroll() {
+  const bar = el("categoryBar");
+  const tabs = el("categoryTabs");
+  const prev = el("categoryPrevBtn");
+  const next = el("categoryNextBtn");
+  const overflowing = tabs.scrollWidth > bar.clientWidth + 1;
+  prev.hidden = !overflowing;
+  next.hidden = !overflowing;
+  if (!overflowing) {
+    tabs.scrollLeft = 0;
+    tabs.classList.remove("fade-left", "fade-right");
+    prev.disabled = true;
+    next.disabled = true;
+    return;
+  }
+  const maxScroll = Math.max(0, tabs.scrollWidth - tabs.clientWidth);
+  const leftEdge = tabs.scrollLeft <= 1;
+  const rightEdge = tabs.scrollLeft >= maxScroll - 1;
+  prev.disabled = leftEdge;
+  next.disabled = rightEdge;
+  tabs.classList.toggle("fade-left", !leftEdge);
+  tabs.classList.toggle("fade-right", !rightEdge);
+}
+function scrollCategories(direction) {
+  const tabs = el("categoryTabs");
+  const step = Math.max(160, Math.round(tabs.clientWidth * 0.65));
+  tabs.scrollBy({ left: direction * step, behavior: "smooth" });
+}
+function scrollActiveCategoryIntoView(smooth = true) {
+  const tabs = el("categoryTabs");
+  const active = tabs.querySelector('[aria-pressed="true"]');
+  if (active && tabs.scrollWidth > tabs.clientWidth + 1) {
+    active.scrollIntoView({
+      behavior: smooth ? "smooth" : "auto",
+      block: "nearest",
+      inline: "nearest",
+    });
+  }
+  updateCategoryScroll();
+}
 function paintTabs() {
   const base = scopeApps();
   document
@@ -348,9 +529,12 @@ function paintTabs() {
     .forEach((b) =>
       b.setAttribute("aria-pressed", String(b.dataset.scope === state.scope)),
     );
-  el("categoryTabs").replaceChildren(
+  const tabs = el("categoryTabs");
+  const prevScroll = tabs.scrollLeft;
+  tabs.replaceChildren(
     ...allCategories().map((cat, i) => {
       const b = make("button", "", categoryLabel(cat));
+      b.type = "button";
       b.setAttribute("aria-pressed", String(state.category === cat));
       b.append(
         make(
@@ -362,10 +546,13 @@ function paintTabs() {
       b.onclick = () => {
         state.category = cat;
         render();
+        scrollActiveCategoryIntoView();
       };
       return b;
     }),
   );
+  tabs.scrollLeft = prevScroll;
+  updateCategoryScroll();
 }
 function renderBrowse(found) {
   const limit = Math.max(0, state.frequentLimit);
@@ -424,9 +611,11 @@ function paintFiltered() {
       ? filtered.map((a) => {
           const row = make("div", "restoreRow"),
             info = make("div"),
+            nameNode = make("strong", "", a.name),
             b = make("button", "restore", t("restoreOne"));
+          nameNode.title = a.name;
           info.append(
-            make("strong", "", a.name),
+            nameNode,
             make("small", "", source(a) + " · " + categoryLabel(category(a))),
           );
           b.onclick = () => send("restore", { id: a.id });
@@ -437,6 +626,7 @@ function paintFiltered() {
   );
 }
 function paintResults() {
+  state.hovered = null;
   const found = waitingForResults ? [] : visible();
   const searching = !!state.query;
   el("groupedListsContainer").hidden = searching;
@@ -479,25 +669,91 @@ function clearSearch() {
   field.focus();
 }
 function reset() {
+  closeHistoryPopover();
   state.scope = "all";
   state.category = ALL_CATEGORY;
   el("searchInput").value = "";
   state.selected = null;
+  state.hovered = null;
   paintTabs();
+  el("categoryTabs").scrollLeft = 0;
+  updateCategoryScroll();
   search();
   el("searchInput").focus();
 }
+function closeHistoryPopover() {
+  el("historyPopover").hidden = true;
+}
+function openHistoryPopover() {
+  closeMenu();
+  const list = el("historyList");
+  const history = Array.isArray(state.prefs.history) ? state.prefs.history : [];
+  if (history.length) {
+    list.replaceChildren(
+      ...history.map((query) => {
+        const btn = make("button", "", query);
+        btn.type = "button";
+        btn.role = "option";
+        btn.title = query;
+        btn.onclick = () => {
+          const field = el("searchInput");
+          field.value = query;
+          state.historyIndex = -1;
+          closeHistoryPopover();
+          search();
+          field.focus({ preventScroll: true });
+        };
+        return btn;
+      }),
+    );
+  } else {
+    list.replaceChildren(make("div", "historyEmpty", t("historyEmpty")));
+  }
+  el("historyPopover").hidden = false;
+}
+function toggleHistoryPopover() {
+  if (el("historyPopover").hidden) openHistoryPopover();
+  else closeHistoryPopover();
+}
+function cycleHistory(step) {
+  const history = Array.isArray(state.prefs.history) ? state.prefs.history : [];
+  if (!history.length) return;
+  const field = el("searchInput");
+  if (state.historyIndex === -1) {
+    state.historyDraft = field.value;
+  }
+  const nextIndex = state.historyIndex + step;
+  if (nextIndex < 0) {
+    state.historyIndex = -1;
+    field.value = state.historyDraft;
+  } else if (nextIndex < history.length) {
+    state.historyIndex = nextIndex;
+    field.value = history[nextIndex];
+  } else {
+    return;
+  }
+  field.focus({ preventScroll: true });
+  field.setSelectionRange(field.value.length, field.value.length);
+  pendingLaunch = false;
+  state.query = field.value.trim();
+  el("clearSearchBtn").hidden = !field.value;
+  requestResults();
+}
 function closeMenu() {
   el("contextMenu").hidden = true;
-  state.context = null;
+  setContext(null);
 }
 function drawer(open, returnFocus = true) {
   closeMenu();
+  closeHistoryPopover();
+  el("drawerBackdrop").hidden = !open;
   el("filterDrawer").hidden = !open;
   el("workbenchWindow")
-    .querySelectorAll(":scope > :not(aside)")
+    .querySelectorAll(":scope > :not(#filterDrawer):not(#drawerBackdrop)")
     .forEach((n) => (n.inert = open));
   if (open) {
+    state.hovered = null;
+    updateFooter();
     paintFiltered();
     el("closeFilterDrawerBtn").focus();
   } else if (returnFocus) el("openFilterDrawerBtn").focus();
@@ -507,6 +763,15 @@ window.workbenchEvent = (type, data) => {
     case "config":
       if (data?.lang === "zh" || data?.lang === "en") {
         state.lang = data.lang;
+      }
+      if (data?.theme === "auto" || data?.theme === "light" || data?.theme === "dark") {
+        state.theme = data.theme;
+        applyTheme();
+      }
+      if (typeof data?.transparentFrame === "boolean") {
+        document.documentElement.classList.toggle("transparent-frame", data.transparentFrame);
+        updateGridLayout();
+        updateCategoryScroll();
       }
       if (Array.isArray(data?.categories) && data.categories.length) {
         state.categories = data.categories;
@@ -519,7 +784,9 @@ window.workbenchEvent = (type, data) => {
       }
       if (Number.isInteger(data?.gridColumns) && data.gridColumns >= 4 && data.gridColumns <= 10) {
         state.gridColumns = data.gridColumns;
-        document.documentElement.style.setProperty("--grid-cols", String(state.gridColumns));
+      }
+      if (data?.hotkeys && typeof data.hotkeys === "object") {
+        state.hotkeys = data.hotkeys;
       }
       if (
         state.category !== ALL_CATEGORY &&
@@ -528,7 +795,9 @@ window.workbenchEvent = (type, data) => {
         state.category = ALL_CATEGORY;
       }
       applyLocale();
+      updateGridLayout();
       paintTabs();
+      scrollActiveCategoryIntoView(false);
       paintResults();
       paintFiltered();
       break;
@@ -571,6 +840,7 @@ window.workbenchEvent = (type, data) => {
       break;
     case "focus":
       drawer(false, false);
+      closeHistoryPopover();
       const field = el("searchInput");
       field.focus({ preventScroll: true });
       field.select();
@@ -579,7 +849,10 @@ window.workbenchEvent = (type, data) => {
 };
 el("logoResetBtn").onclick = reset;
 el("resetFiltersBtn").onclick = reset;
-el("searchInput").oninput = search;
+el("searchInput").oninput = () => {
+  state.historyIndex = -1;
+  search();
+};
 el("searchInput").onfocus = () => {
   if (state.query) select(firstCard()?.dataset.id ?? null);
 };
@@ -625,13 +898,55 @@ el("footerFavoriteBtn").onclick = () => {
 for (const button of ["emptyOpenFilterBtn", "openFilterDrawerBtn"])
   el(button).onclick = () => drawer(true);
 el("closeFilterDrawerBtn").onclick = () => drawer(false);
+el("drawerBackdrop").onclick = () => drawer(false);
 el("clearAllFilteredBtn").onclick = () => send("restoreAll");
+el("categoryPrevBtn").onclick = () => scrollCategories(-1);
+el("categoryNextBtn").onclick = () => scrollCategories(1);
+el("categoryBar").addEventListener(
+  "wheel",
+  (e) => {
+    const tabs = el("categoryTabs");
+    if (tabs.scrollWidth <= tabs.clientWidth + 1) return;
+    const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+    if (!delta) return;
+    e.preventDefault();
+    tabs.scrollLeft += delta;
+  },
+  { passive: false },
+);
+el("categoryTabs").addEventListener("scroll", updateCategoryScroll, {
+  passive: true,
+});
+el("categoryTabs").addEventListener("focusin", (e) => {
+  const button = e.target.closest("button");
+  const tabs = el("categoryTabs");
+  if (button && tabs.scrollWidth > tabs.clientWidth + 1) {
+    button.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+  }
+});
+if (typeof ResizeObserver === "function") {
+  new ResizeObserver(updateCategoryScroll).observe(el("categoryBar"));
+  new ResizeObserver(updateGridLayout).observe(el("gridScrollArea"));
+}
+window.addEventListener("resize", () => {
+  updateCategoryScroll();
+  updateGridLayout();
+});
 document.addEventListener("click", (e) => {
   if (!el("contextMenu").contains(e.target)) closeMenu();
+  if (!el("historyPopover").contains(e.target) && e.target !== el("searchInput")) {
+    closeHistoryPopover();
+  }
 });
 el("gridScrollArea").onscroll = () => {
   closeMenu();
 };
+el("gridScrollArea").addEventListener("mouseleave", () => {
+  if (state.hovered !== null) {
+    state.hovered = null;
+    updateFooter();
+  }
+});
 document.addEventListener("contextmenu", (e) => e.preventDefault());
 function launchFirst() {
   const first = firstCard();
@@ -640,6 +955,108 @@ function launchFirst() {
 function firstCard() {
   if (state.query) return el("searchGrid").firstElementChild;
   return [...document.querySelectorAll(".card")].find((card) => !card.closest("[hidden]"));
+}
+function visibleCards() {
+  return [...document.querySelectorAll(".card")].filter((b) => !b.closest("[hidden]"));
+}
+function targetAppId() {
+  return (
+    document.activeElement?.closest(".card")?.dataset.id ??
+    state.selected ??
+    firstCard()?.dataset.id ??
+    null
+  );
+}
+function targetCard(id) {
+  if (!id) return null;
+  const active = document.activeElement?.closest(".card");
+  if (active && active.dataset.id === id) return active;
+  return document.querySelector(`.card[data-id="${CSS.escape(id)}"]`);
+}
+function openContextMenuForTarget() {
+  const id = targetAppId();
+  if (!id) return;
+  const app = state.apps.find((item) => item.id === id);
+  if (!app) return;
+  const cardNode = targetCard(id);
+  const rect = cardNode?.getBoundingClientRect();
+  const x = rect ? Math.round(rect.left + rect.width * 0.55) : 120;
+  const y = rect ? Math.round(rect.top + rect.height * 0.55) : 120;
+  menu(app, x, y);
+  el("contextMenu").querySelector("button:not(:disabled)")?.focus({ preventScroll: true });
+}
+function pageGrid(direction) {
+  const area = el("gridScrollArea");
+  const step = Math.max(120, Math.round(area.clientHeight * 0.85));
+  area.scrollBy({ top: direction * step, behavior: "smooth" });
+  const cards = visibleCards();
+  if (!cards.length) return;
+  const active = document.activeElement?.closest(".card");
+  if (!active && !state.query) return;
+  const origin = (active ?? cards[0]).getBoundingClientRect();
+  const targetTop = origin.top + direction * step;
+  let best = cards[0];
+  let bestScore = Infinity;
+  for (const c of cards) {
+    const rect = c.getBoundingClientRect();
+    const score = Math.abs(rect.top - targetTop) * 10 + Math.abs(rect.left - origin.left);
+    if (score < bestScore) {
+      bestScore = score;
+      best = c;
+    }
+  }
+  best.focus({ preventScroll: true });
+}
+function matchesCombo(e, combo) {
+  if (!combo || typeof combo.key !== "string" || !combo.key) return false;
+  if (
+    e.ctrlKey !== !!combo.ctrl ||
+    e.shiftKey !== !!combo.shift ||
+    e.altKey !== !!combo.alt ||
+    e.metaKey !== !!combo.meta
+  ) {
+    return false;
+  }
+  const key = combo.key;
+  if (key.length === 1) {
+    if (/^[a-z]$/i.test(key)) {
+      return e.key.toLowerCase() === key.toLowerCase() || e.code === `Key${key.toUpperCase()}`;
+    }
+    if (/^[0-9]$/.test(key)) {
+      return e.key === key || e.code === `Digit${key}` || e.code === `Numpad${key}`;
+    }
+    if (key === "+") {
+      return e.key === "+" || e.key === "=" || e.code === "Equal" || e.code === "NumpadAdd";
+    }
+    if (key === "-") {
+      return e.key === "-" || e.code === "Minus" || e.code === "NumpadSubtract";
+    }
+    if (key === "[") return e.key === "[" || e.code === "BracketLeft";
+    if (key === "]") return e.key === "]" || e.code === "BracketRight";
+    return e.key === key;
+  }
+  return e.key === key;
+}
+function matchesOpenResultDigit(e, openResult) {
+  if (!openResult) return null;
+  if (
+    e.ctrlKey !== !!openResult.ctrl ||
+    e.shiftKey !== !!openResult.shift ||
+    e.altKey !== !!openResult.alt ||
+    e.metaKey !== !!openResult.meta
+  ) {
+    return null;
+  }
+  const match = e.code?.match(/^(?:Digit|Numpad)([1-9])$/) || e.key?.match(/^([1-9])$/);
+  return match ? Number(match[1]) : null;
+}
+function navigatePopup(container, key) {
+  const buttons = [...container.querySelectorAll("button:not(:disabled)")];
+  if (!buttons.length) return;
+  const idx = buttons.indexOf(document.activeElement);
+  const delta = key === "ArrowDown" ? 1 : -1;
+  const next = idx === -1 ? (delta > 0 ? 0 : buttons.length - 1) : (idx + delta + buttons.length) % buttons.length;
+  buttons[next].focus();
 }
 function adjacentCard(buttons, current, key) {
   const direction = key === "ArrowLeft" || key === "ArrowUp" ? -1 : 1;
@@ -679,7 +1096,7 @@ document.addEventListener("keydown", (e) => {
       field.focus();
     return;
   }
-  if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && (e.code === "KeyI" || e.key.toLowerCase() === "i")) {
+  if (matchesCombo(e, state.hotkeys.settingWindow)) {
     e.preventDefault();
     pendingLaunch = false;
     if (!e.repeat) send("openSettings");
@@ -689,15 +1106,168 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
     if (e.repeat) return;
     pendingLaunch = false;
-    if (field.value) {
+    if (!el("historyPopover").hidden) closeHistoryPopover();
+    else if (!el("contextMenu").hidden) closeMenu();
+    else if (!el("filterDrawer").hidden) drawer(false);
+    else if (field.value) {
       drawer(false, false);
       clearSearch();
-    } else if (!el("contextMenu").hidden) closeMenu();
-    else if (!el("filterDrawer").hidden) drawer(false);
-    else send("hide");
+    } else send("hide");
     return;
   }
-  if (!el("filterDrawer").hidden || !el("contextMenu").hidden) return;
+  if (!el("filterDrawer").hidden) return;
+  if (!el("contextMenu").hidden) {
+    if (
+      matchesCombo(e, state.hotkeys.openContextMenu) ||
+      (e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && e.key === "Enter")
+    ) {
+      e.preventDefault();
+      if (!e.repeat) closeMenu();
+      return;
+    }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      navigatePopup(el("contextMenu"), e.key);
+    }
+    return;
+  }
+  if (!el("historyPopover").hidden) {
+    if (matchesCombo(e, state.hotkeys.openHistory)) {
+      e.preventDefault();
+      if (!e.repeat) closeHistoryPopover();
+      return;
+    }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      navigatePopup(el("historyList"), e.key);
+      return;
+    }
+  }
+  if (matchesCombo(e, state.hotkeys.openHistory)) {
+    e.preventDefault();
+    if (!e.repeat) toggleHistoryPopover();
+    return;
+  }
+  if (matchesCombo(e, state.hotkeys.cycleHistoryUp)) {
+    e.preventDefault();
+    if (!e.repeat) cycleHistory(1);
+    return;
+  }
+  if (matchesCombo(e, state.hotkeys.cycleHistoryDown)) {
+    e.preventDefault();
+    if (!e.repeat) cycleHistory(-1);
+    return;
+  }
+  if (matchesCombo(e, state.hotkeys.openContextMenu)) {
+    e.preventDefault();
+    if (!e.repeat) openContextMenuForTarget();
+    return;
+  }
+  if (matchesCombo(e, state.hotkeys.selectPrevPage)) {
+    e.preventDefault();
+    pageGrid(-1);
+    return;
+  }
+  if (matchesCombo(e, state.hotkeys.selectNextPage)) {
+    e.preventDefault();
+    pageGrid(1);
+    return;
+  }
+  const digit = matchesOpenResultDigit(e, state.hotkeys.openResult);
+  if (digit !== null) {
+    e.preventDefault();
+    if (!e.repeat) {
+      const target = visibleCards()[digit - 1];
+      if (target) send("launch", { id: target.dataset.id });
+    }
+    return;
+  }
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key === "F12") {
+    e.preventDefault();
+    if (!e.repeat) send("toggleGameMode");
+    return;
+  }
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && (e.code === "KeyR" || e.key.toLowerCase() === "r")) {
+    e.preventDefault();
+    if (!e.repeat) {
+      if (state.query) requestResults();
+      else send("refresh");
+    }
+    return;
+  }
+  if (!e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key === "F5") {
+    e.preventDefault();
+    if (!e.repeat) send("refresh");
+    return;
+  }
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && (e.key === "[" || e.code === "BracketLeft")) {
+    e.preventDefault();
+    send("adjustSize", { dw: -80, dh: 0 });
+    return;
+  }
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && (e.key === "]" || e.code === "BracketRight")) {
+    e.preventDefault();
+    send("adjustSize", { dw: 80, dh: 0 });
+    return;
+  }
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && (e.key === "+" || e.key === "=" || e.code === "Equal" || e.code === "NumpadAdd")) {
+    e.preventDefault();
+    send("adjustSize", { dw: 0, dh: 60 });
+    return;
+  }
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && (e.key === "-" || e.code === "Minus" || e.code === "NumpadSubtract")) {
+    e.preventDefault();
+    send("adjustSize", { dw: 0, dh: -60 });
+    return;
+  }
+  if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && (e.code === "KeyC" || e.key.toLowerCase() === "c")) {
+    const id = targetAppId();
+    if (id) {
+      e.preventDefault();
+      if (!e.repeat) send("copyPath", { id });
+      return;
+    }
+  }
+  if (e.key === "Enter") {
+    if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) {
+      const id = targetAppId();
+      if (id) {
+        e.preventDefault();
+        if (!e.repeat) send("launchAdmin", { id });
+      }
+      return;
+    }
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
+      const id = targetAppId();
+      const app = id ? state.apps.find((item) => item.id === id) : null;
+      if (app) {
+        e.preventDefault();
+        if (!e.repeat) {
+          if (app.canLocate) send("locate", { id: app.id });
+          else toast(t("ctxNoLocationTitle"));
+        }
+      }
+      return;
+    }
+    if (!e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) {
+      e.preventDefault();
+      if (!e.repeat) openContextMenuForTarget();
+      return;
+    }
+    if (!e.ctrlKey && !e.shiftKey && e.altKey && !e.metaKey) {
+      const id = targetAppId();
+      if (id) {
+        e.preventDefault();
+        if (!e.repeat) {
+          const rect = targetCard(id)?.getBoundingClientRect();
+          const x = rect ? Math.round(rect.left + rect.width / 2) : 120;
+          const y = rect ? Math.round(rect.top + rect.height / 2) : 120;
+          send("nativeMenu", { id, x, y });
+        }
+      }
+      return;
+    }
+  }
   const input = e.target === el("searchInput"),
     active = e.target.closest(".card");
   if (
@@ -716,6 +1286,7 @@ document.addEventListener("keydown", (e) => {
       field.selectionEnd ?? field.value.length,
       "end",
     );
+    state.historyIndex = -1;
     search();
     return;
   }
@@ -733,43 +1304,88 @@ document.addEventListener("keydown", (e) => {
   }
   if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) return;
   if (input && e.key !== "ArrowDown" && !(state.query && e.key === "ArrowUp")) return;
-  const buttons = [...document.querySelectorAll(".card")].filter((b) => !b.closest("[hidden]"));
+  const buttons = visibleCards();
   if (!buttons.length) return;
   const next = input && !state.query ? buttons[0] : adjacentCard(buttons, active ?? buttons[0], e.key);
   next.focus();
   e.preventDefault();
 });
+const RESIZE_CURSORS = {
+  1: "ew-resize",
+  2: "ew-resize",
+  3: "ns-resize",
+  4: "nwse-resize",
+  5: "nesw-resize",
+  6: "ns-resize",
+  7: "nesw-resize",
+  8: "nwse-resize",
+};
+function resizeEdge(clientX, clientY, target) {
+  if (!el("contextMenu").hidden && target?.closest?.("#contextMenu")) {
+    return 0;
+  }
+  const rect = el("workbenchWindow").getBoundingClientRect();
+  const outerGrip = 6;
+  const innerGrip = 5;
+  if (
+    clientX < rect.left - outerGrip ||
+    clientX > rect.right + outerGrip ||
+    clientY < rect.top - outerGrip ||
+    clientY > rect.bottom + outerGrip
+  ) {
+    return 0;
+  }
+  const left = clientX <= rect.left + innerGrip;
+  const right = clientX >= rect.right - innerGrip;
+  const top = clientY <= rect.top + innerGrip;
+  const bottom = clientY >= rect.bottom - innerGrip;
+  return top
+    ? left
+      ? 4
+      : right
+        ? 5
+        : 3
+    : bottom
+      ? left
+        ? 7
+        : right
+          ? 8
+          : 6
+      : left
+        ? 1
+        : right
+          ? 2
+          : 0;
+}
+function setResizeCursor(edge) {
+  if (edge) {
+    document.documentElement.dataset.resize = RESIZE_CURSORS[edge];
+  } else {
+    delete document.documentElement.dataset.resize;
+  }
+}
+document.addEventListener("mousemove", (event) => {
+  setResizeCursor(resizeEdge(event.clientX, event.clientY, event.target));
+});
+document.addEventListener("mouseleave", () => setResizeCursor(0));
+window.addEventListener("blur", () => setResizeCursor(0));
 // Win32 supplies native resizing for the borderless surface.
 document.addEventListener(
   "mousedown",
   (event) => {
     if (event.button !== 0) return;
-    const grip = 4;
-    const left = event.clientX < grip,
-      right = event.clientX >= innerWidth - grip;
-    const top = event.clientY < grip,
-      bottom = event.clientY >= innerHeight - grip;
-    const edge = top
-      ? left
-        ? 4
-        : right
-          ? 5
-          : 3
-      : bottom
-        ? left
-          ? 7
-          : right
-            ? 8
-            : 6
-        : left
-          ? 1
-          : right
-            ? 2
-            : 0;
+    const edge = resizeEdge(event.clientX, event.clientY, event.target);
     if (edge) {
       event.preventDefault();
       event.stopPropagation();
       send("resize", { edge });
+    } else if (
+      document.documentElement.classList.contains("transparent-frame") &&
+      !event.target.closest("#workbenchWindow, #contextMenu, #toastContainer")
+    ) {
+      if (!el("filterDrawer").hidden) drawer(false);
+      else if (!el("contextMenu").hidden) closeMenu();
+      else send("hide");
     }
   },
   true,
@@ -781,5 +1397,6 @@ toolbar.addEventListener("mousedown", (e) => {
     send("drag");
   }
 });
+updateGridLayout();
 render();
 send("ready");

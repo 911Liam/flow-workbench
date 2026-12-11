@@ -75,6 +75,7 @@ impl Default for SourceRules {
 #[serde(rename_all = "camelCase", default)]
 pub struct WorkbenchRulesPatch {
     pub language: Option<String>,
+    pub theme: Option<String>,
     pub show_inbox_apps: Option<bool>,
     pub hide_on_launch: Option<bool>,
     pub hide_on_blur: Option<bool>,
@@ -85,6 +86,7 @@ pub struct WorkbenchRulesPatch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkbenchRules {
     pub language: String,
+    pub theme: String,
     pub show_inbox_apps: bool,
     pub hide_on_launch: bool,
     pub hide_on_blur: bool,
@@ -96,6 +98,7 @@ impl Default for WorkbenchRules {
     fn default() -> Self {
         Self {
             language: "auto".to_string(),
+            theme: "auto".to_string(),
             show_inbox_apps: true,
             hide_on_launch: true,
             hide_on_blur: true,
@@ -307,6 +310,16 @@ impl CompiledRules {
                 };
                 let categories =
                     build_categories(seed_categories, &user_rules, &default_category);
+                let inbox_fallback_category = if categories.iter().any(|c| c == &inbox_fallback_category) {
+                    inbox_fallback_category
+                } else {
+                    default_category.clone()
+                };
+                let builtin_category_rules = self
+                    .builtin_category_rules
+                    .into_iter()
+                    .filter(|rule| categories.iter().any(|c| c == &rule.category))
+                    .collect();
                 let filter = match user.filter {
                     Some(patch) => self.filter.merge(patch),
                     None => self.filter,
@@ -322,7 +335,7 @@ impl CompiledRules {
                     sources,
                     workbench,
                     user_category_rules: user_rules,
-                    builtin_category_rules: self.builtin_category_rules,
+                    builtin_category_rules,
                     filter,
                     origin,
                 }
@@ -333,6 +346,11 @@ impl CompiledRules {
                     &user_rules,
                     &default_category,
                 );
+                let inbox_fallback_category = if categories.iter().any(|c| c == &inbox_fallback_category) {
+                    inbox_fallback_category
+                } else {
+                    default_category.clone()
+                };
                 let filter = match user.filter {
                     Some(patch) => FilterRules::from_patch(patch),
                     None => self.filter,
@@ -384,10 +402,21 @@ impl SourceRules {
     }
 }
 
+pub fn normalize_theme_setting(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "light" => "light".to_string(),
+        "dark" => "dark".to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
 impl WorkbenchRules {
     fn apply(mut self, patch: WorkbenchRulesPatch) -> Self {
         if let Some(language) = patch.language {
             self.language = crate::i18n::normalize_language_setting(&language);
+        }
+        if let Some(theme) = patch.theme {
+            self.theme = normalize_theme_setting(&theme);
         }
         if let Some(show_inbox_apps) = patch.show_inbox_apps {
             self.show_inbox_apps = show_inbox_apps;
@@ -835,5 +864,40 @@ mod tests {
             compiled.filter.keep_all_in_directories,
             vec![r"D:\Program Files\PostgreSQL\18"]
         );
+    }
+
+    #[test]
+    fn deleted_categories_drop_builtin_rules_and_fall_back_inbox_to_default() {
+        let compiled = CompiledRules::from_user_json(
+            r#"{
+                "categories": ["测试", "未分类"]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(compiled.categories, vec!["测试", "未分类"]);
+        assert_eq!(compiled.inbox_fallback_category, "未分类");
+        assert!(compiled
+            .builtin_category_rules
+            .iter()
+            .all(|rule| compiled.categories.contains(&rule.category)));
+    }
+
+    #[test]
+    fn normalizes_theme_setting() {
+        assert_eq!(CompiledRules::builtin().workbench.theme, "auto");
+        assert_eq!(normalize_theme_setting("dark"), "dark");
+        assert_eq!(normalize_theme_setting(" LIGHT "), "light");
+        assert_eq!(normalize_theme_setting("invalid"), "auto");
+
+        let dark = CompiledRules::from_user_json(r#"{"workbench":{"theme":"dark"}}"#).unwrap();
+        assert_eq!(dark.workbench.theme, "dark");
+
+        let light = CompiledRules::from_user_json(r#"{"workbench":{"theme":"LIGHT"}}"#).unwrap();
+        assert_eq!(light.workbench.theme, "light");
+
+        let fallback =
+            CompiledRules::from_user_json(r#"{"workbench":{"theme":"sepia"}}"#).unwrap();
+        assert_eq!(fallback.workbench.theme, "auto");
     }
 }

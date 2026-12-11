@@ -163,6 +163,34 @@ pub fn restored_app(lang: Lang) -> &'static str {
     }
 }
 
+pub fn copied_path(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Zh => "已复制路径到剪贴板",
+        Lang::En => "Copied path to clipboard",
+    }
+}
+
+pub fn copy_path_failed(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Zh => "无法复制路径",
+        Lang::En => "Unable to copy path",
+    }
+}
+
+pub fn native_menu_failed(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Zh => "无法打开系统右键菜单",
+        Lang::En => "Unable to open native context menu",
+    }
+}
+
+pub fn toggle_game_mode_failed(lang: Lang, error: &impl std::fmt::Display) -> String {
+    match lang {
+        Lang::Zh => format!("无法切换 Flow Launcher 游戏模式：{error}"),
+        Lang::En => format!("Unable to toggle Flow Launcher Game Mode: {error}"),
+    }
+}
+
 pub fn rules_read_failed(lang: Lang, path: &Path, error: &impl std::fmt::Display) -> String {
     match lang {
         Lang::Zh => format!(

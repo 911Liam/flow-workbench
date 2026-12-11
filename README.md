@@ -1,58 +1,152 @@
-# Flow Launcher 应用工作台
+<p align="center">
+  <img src="./workbench.png" width="90" alt="Flow App Workbench Logo" />
+</p>
 
-忘了应用名时，按 **`Ctrl + Shift + 空格`** 打开工作台，从图标网格里找到它。记得名字的一部分，也可以直接输入中文、拼音或英文缩写，再按 `Enter` 启动。
+<h1 align="center">Flow App Workbench（应用工作台）</h1>
 
-**[下载最新版本的 Windows x64 插件包](https://github.com/911Liam/flow-workbench/releases/latest)**
+<p align="center">
+  为 <a href="https://github.com/Flow-Launcher/Flow.Launcher">Flow Launcher</a> 打造的图标网格应用工作台插件，支持中文拼音搜索、使用频次排序、智能去重与可视化设置。
+</p>
 
-## 安装
+<p align="center">
+  <a href="https://github.com/Flow-Launcher/Flow.Launcher"><img src="https://img.shields.io/badge/Flow%20Launcher-2.0.0+-blue" alt="Flow Launcher 2.0.0+" /></a>
+  <a href="https://github.com/911Liam/flow-workbench/releases/latest"><img src="https://img.shields.io/github/v/release/911Liam/flow-workbench" alt="Latest Release" /></a>
+  <a href="https://github.com/911Liam/flow-workbench/releases"><img src="https://img.shields.io/github/downloads/911Liam/flow-workbench/total" alt="Downloads" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078D6" alt="Platform Windows x64" />
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/911Liam/flow-workbench" alt="License" /></a>
+</p>
 
-已验证环境为 **Windows x64 + Flow Launcher 2.1.4**。工作台使用 Microsoft Edge WebView2 Runtime 显示界面，页面资源已随插件打包。
+<p align="center">
+  <a href="https://github.com/911Liam/flow-workbench/releases/latest"><strong>下载最新 Windows x64 插件包</strong></a> ·
+  <a href="https://github.com/911Liam/flow-workbench/issues">反馈问题</a>
+</p>
 
-1. 下载 Windows x64 插件包，在 Flow 搜索框输入 `pm install `，接着填入 ZIP 文件的完整路径，确认安装。
-2. 按 Flow 提示完成安装或重启。用本地 ZIP 安装后，目录为 `%APPDATA%\FlowLauncher\Plugins\FlowAppWorkbench-<版本>`。
-3. 按 `Ctrl + Shift + 空格` 打开工作台，再按一次即可收起。也可以在 Flow 搜索框输入 `工作台` 或 `apps`，然后回车。
+---
 
-如果使用手动解压安装，退出 Flow，把包内整个 `FlowAppWorkbench` 文件夹放入 `%APPDATA%\FlowLauncher\Plugins`。如果能通过 `apps` 打开，但热键没有响应，可以在插件设置里查看热键状态。
+忘记应用全称时，按 **`Ctrl + Shift + 空格`** 呼出应用工作台，在图标网格里直接挑选；记得几个字或拼音首字母，输入即可秒找并按 `Enter` 启动。页面资源已随插件打包，完全本地运行。
 
-## 启动热键
+## ✨ 核心特性
 
-在 Flow Launcher 的「设置 → 插件」展开「应用工作台」，点击「录制热键」，直接按下新的组合键。松开主键即保存，按 `Esc` 或移开焦点可取消录制。正常模式下改键立即生效，遇到冲突时保留原组合。点击「恢复默认」可切回 `Ctrl + Shift + 空格`。
+- **图标网格与全局热键**：默认 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd> 一键打开或收起，支持自定义热键与 Flow 游戏模式自动暂停/恢复；也可在 Flow 搜索框输入 `apps` 或 `工作台` 打开。
+- **中文拼音与模糊搜索**：支持中文、拼音全拼、拼音首字母、英文驼峰缩写、子序列及拼写容错，支持字符匹配高亮，并结合启动频次进行对数加权排序。
+- **多来源索引与智能去重**：按需索引 UWP、开始菜单、注册表（App Paths）、桌面快捷方式、自定义便携目录与排除目录；自动隐藏卸载/维护入口、合并 32/64 位启动器及同目录辅助程序。
+- **高效应用整理**：提供常用栏、收藏夹、自动推荐与自定义分类、一键隐藏/恢复抽屉，以及右键直接打开安装位置。
+- **原生 Flow Launcher 体验**：内置可视化设置面板，修改后自动通知工作台重新索引；支持简体中文与 English 随 Flow 切换或手动指定；配置与缓存遵循 Flow 标准目录，卸载且不保留配置时自动清理。
 
-开启 Flow Launcher 的游戏模式后，工作台会释放全局热键，退出游戏模式后自动恢复。也可在 Flow 搜索框输入 `apps` 或 `工作台` 打开。
+## 📋 运行要求与兼容性
 
-## 搜索与启动
+| 依赖项 | 要求 | 说明 |
+| --- | --- | --- |
+| 操作系统 | Windows 10 / Windows 11 (x64) | 仅支持 64 位 Windows |
+| Flow Launcher | **`v2.0.0` 及以上** | 需 `.NET 9` 宿主环境，已在 `v2.1.4` 实测验证；不支持基于 `.NET 7` 的 `v1.x` |
+| 运行时 | Microsoft Edge WebView2 Runtime | Windows 11 及新版 Windows 10 通常已预装 |
+
+## 🚀 安装方式
+
+### 方式一：通过 Flow Launcher 命令安装本地包（推荐）
+
+1. 前往 [Releases](https://github.com/911Liam/flow-workbench/releases/latest) 下载最新的 `FlowAppWorkbench-<版本>-win-x64.zip`。
+2. 呼出 Flow Launcher，输入 `pm install <ZIP 文件完整路径>` 并回车确认。
+3. 按 Flow 提示完成安装或重启（安装目录为 `%APPDATA%\FlowLauncher\Plugins\FlowAppWorkbench-<版本>`）。
+
+### 方式二：手动解压安装
+
+1. 完全退出 Flow Launcher。
+2. 解压下载的 ZIP，将包内整个 `FlowAppWorkbench` 文件夹放入 `%APPDATA%\FlowLauncher\Plugins\`（便携版为 `UserData\Plugins\`）。
+3. 重新启动 Flow Launcher。
+
+> 若能通过 `apps` 打开工作台，但全局热键没有响应，可在 Flow Launcher 的插件设置中查看当前热键占用状态并重新录制。
+
+## 🎯 使用指南
+
+### 呼出与快捷操作
+
+- 按 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd> 打开或收起工作台。
+- 在 Flow Launcher 搜索框输入 `apps` 或 `工作台`，回车打开工作台。
 
 | 想做什么 | 操作 |
 | --- | --- |
 | 按拼音找微信 | 输入 `weixin` 或 `wx` |
-| 按英文缩写找 PowerShell | 输入 `ps`。拼错字母也能匹配，例如 `chorme` 可以找到 Chrome |
-| 启动应用 | 搜索结果按匹配得分排列。在搜索框按 `Enter` 打开首项，或单击任一图标启动 |
-| 用键盘挑选结果 | 搜索时默认选中首项。按 `↑` 或 `↓` 移动选择，首行按 `↑` 选上一项，末行按 `↓` 选下一项。按 `Enter` 启动选中的应用 |
-| 清空搜索或收起工作台 | 搜索框有内容时按 `Esc` 清空，再按一次隐藏工作台。点击窗口外部也可收起 |
-| 打开 Flow Launcher 设置 | 在工作台按 `Ctrl + I`。如果将它设为启动热键，则优先用于打开或收起工作台 |
+| 按英文缩写 / 容错搜索 | 输入 `ps` 找到 PowerShell；输入 `chorme` 也能匹配 Chrome |
+| 启动应用 | 搜索结果按匹配得分排列；按 <kbd>Enter</kbd> 启动首项，或单击任意图标 |
+| 用键盘挑选结果 | 搜索时默认选中首项；按 <kbd>↑</kbd> / <kbd>↓</kbd> 移动选择，按 <kbd>Enter</kbd> 启动 |
+| 清空搜索或收起工作台 | 有输入时按 <kbd>Esc</kbd> 清空，再按一次 <kbd>Esc</kbd> 或点击窗口外部收起 |
+| 打开 Flow Launcher 设置 | 在工作台按 <kbd>Ctrl</kbd> + <kbd>I</kbd>（若将该组合设为启动热键，则优先切换工作台） |
 
-## 整理应用
+### 整理与筛选应用
 
-- **常用与收藏**：常用栏显示最多 7 个从工作台启动次数最多的应用。要固定自己的选择，右键图标选「加入收藏」，再从「收藏」查看。
-- **来源与分类**：「全部」将已安装应用和 Windows 自带应用分组展示。办公、开发、设计等用途分类会自动推荐；右键「移动到分类」可以手动调整，选「自动」可恢复推荐。
-- **过滤与恢复**：右键选「加到过滤」即可隐藏条目。点右上角「已过滤」，可逐项或全部恢复。
+- **常用与收藏**：常用栏默认展示最多 7 个高频启动应用；右键图标选「加入收藏」可固定到「收藏」视图。
+- **来源与分类**：「全部」视图将已安装应用与 Windows 自带应用分组展示；用途分类会自动推荐，右键「移动到分类」可手动调整或切回「自动」。
+- **过滤与恢复**：右键选择「加到过滤」即可隐藏条目；点击右上角「已过滤」可打开抽屉逐项或全部恢复。
+- **便携软件补充**：若便携软件未自动收录，可在插件设置中添加自定义扫描目录，或将主程序快捷方式放入开始菜单（<kbd>Win</kbd> + <kbd>R</kbd> 运行 `shell:programs`）后刷新。
 
-工作台读取 Windows 应用目录中的桌面程序、商店应用和已识别的系统管理工具。网页、文档、文件夹、卸载程序等入口会被过滤。便携软件若没有出现在列表里，可将指向主程序的快捷方式放入开始菜单（`Win + R` 输入 `shell:programs`），然后在工作台点刷新。
+## ⚙️ 设置与自定义规则
 
-## 从源码构建
+在 Flow Launcher 的 **「设置 → 插件 → 应用工作台」** 中可直接配置：
 
-构建需要 PowerShell 7、Rust 的 Windows x64 MSVC 工具链、Visual Studio C++ 构建工具、.NET 10 或更新的 SDK 和已安装的 Flow Launcher 2.1.4。在仓库根目录运行以下命令。
+- **界面语言**：跟随 Flow Launcher（自动）、简体中文、English（切换后实时生效）。
+- **启动热键**：点击「录制热键」按下新组合键，松开主键即保存，按 <kbd>Esc</kbd> 或移开焦点取消；支持一键恢复默认。
+- **索引程序源**：开关 `UWP 应用`、`开始菜单`、`注册表 (App Paths)`、`桌面快捷方式`，添加/移除自定义扫描目录与排除目录。
+- **过滤与体验选项**：隐藏卸载程序与维护入口、同程序主入口去重、同目录主程序折叠、多架构启动器合并、显示 Windows 自带应用、启动/失焦自动收起、多应用保留目录，以及常用栏数量（0–14）与每行列数（5–10）。
+- **分类管理**：在面板中添加、删除、调整分类顺序或恢复默认分类。
+
+### 配置与缓存目录
+
+- **配置文件**（`settings.json`、`hotkey.txt`、`rules.json`）：保存在 Flow Launcher 插件设置目录（通常为 `%APPDATA%\FlowLauncher\Settings\Plugins\FlowAppWorkbench\`，便携版为 `UserData\Settings\Plugins\FlowAppWorkbench\`）。
+- **WebView2 缓存**：保存在 Flow Launcher 插件缓存目录中。
+- **卸载清理**：通过 Flow Launcher 卸载插件且不保留配置时，上述设置与缓存目录会由宿主自动清理。
+
+### 高级规则（`rules.json`）
+
+内置默认规则保存在 [`rules.default.json`](rules.default.json)。如需精细定制自动归类或关键字过滤，可在插件设置面板点击 **「编辑高级规则 (rules.json)」** 打开编辑，保存后点击 **「立即重新索引」** 或工作台右上角刷新即可生效。默认为 `"mode": "merge"` 追加合并，设为 `"mode": "replace"` 可完全替换内置分类规则：
+
+```json
+{
+  "mode": "merge",
+  "categoryRules": [
+    {
+      "category": "AI",
+      "names": ["Cursor", "Ollama"],
+      "keywords": ["copilot"],
+      "paths": ["\\ollama\\"]
+    }
+  ],
+  "filter": {
+    "hiddenNameKeywords": ["updater"]
+  }
+}
+```
+
+## 🛠️ 从源码构建与发布
+
+<details>
+<summary>展开查看本地构建环境要求与 CI 发布流程</summary>
+
+### 本地构建
+
+构建环境需准备 **PowerShell 7**、**Rust Windows x64 MSVC 工具链**、**Visual Studio C++ 构建工具**、**.NET 10+ SDK** 以及 **Flow Launcher 2.0.0+**（默认从 `%LOCALAPPDATA%\FlowLauncher\app-2.1.4` 引用宿主程序集）。在仓库根目录执行：
 
 ```powershell
 pwsh -File .\package.ps1
 ```
 
-脚本从 `Cargo.toml` 读取版本，构建 Rust 工作台和 C# 适配器，生成 `plugin.json`，校验压缩包内的 DLL、EXE 和图标，最后输出 `dist\FlowAppWorkbench-<版本>-win-x64.zip`。适配器默认引用 `%LOCALAPPDATA%\FlowLauncher\app-2.1.4` 的宿主组件。自定义安装目录可在命令末尾加上 `-FlowInstallDir 'D:\你的安装目录'`。
+若 Flow Launcher 安装在自定义路径，可通过 `-FlowInstallDir` 指定包含 `Flow.Launcher.Plugin.dll` 的目录：
 
-## 自动构建与发布
+```powershell
+pwsh -File .\package.ps1 -FlowInstallDir 'D:\Tools\FlowLauncher\app-2.1.4'
+```
 
-向 `main` 提交 PR、推送到 `main`，或在 GitHub Actions 的 **Build and release** 页面点击 **Run workflow**，都会运行 Rust 单元测试、构建 Windows x64 插件并校验 ZIP。可在该次运行的 **Artifacts → windows-x64-package** 下载构建结果，解开外层压缩包即可得到插件 ZIP。
+脚本会读取 `Cargo.toml` 版本号，编译 Rust 工作台（`x86_64-pc-windows-msvc`）与 C# 适配器，生成 `plugin.json`，并校验打包产物后输出 `dist\FlowAppWorkbench-<版本>-win-x64.zip`。
 
-正式发版时，先提交并推送包含新版 `Cargo.toml` 和 `Cargo.lock` 的代码，再给该提交打上 `v主版本.次版本.修订号` 标签并推送。例如，发布 `0.6.7` 使用 `git tag v0.6.7` 和 `git push origin v0.6.7`。标签必须与 `Cargo.toml` 的版本一致。测试、打包及校验成功后，工作流会创建 GitHub Release 并附上安装包。发布使用仓库自带的 `GITHUB_TOKEN`。
+> 若修改了 `Cargo.toml` 中的版本号，构建或提交前需先运行 `cargo update --workspace --offline` 同步 `Cargo.lock`，否则 `--locked` 校验会报错中断。
 
-[MIT 许可证](LICENSE)
+### 自动构建与发布
+
+- 向 `main` 提交 PR、推送到 `main` 或手动触发 GitHub Actions 的 **Build and release** 工作流，会自动运行 `cargo test --locked`、拉取 Flow Launcher 2.1.4 宿主程序集构建并校验 ZIP，产物上传至 **Artifacts → windows-x64-package**。
+- 正式发版时，提交并推送同步后的 `Cargo.toml` 与 `Cargo.lock`，再推送与版本号一致的标签（如 `git tag v0.6.9 && git push origin v0.6.9`），校验通过后会自动创建 GitHub Release 并附带安装包。
+
+</details>
+
+## 📄 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。

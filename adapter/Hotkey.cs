@@ -31,9 +31,9 @@ internal readonly record struct Hotkey(ModifierKeys Modifiers, Key Key)
             (Key is Key.Space or >= Key.A and <= Key.Z or >= Key.D0 and <= Key.D9 or >= Key.NumPad0 and <= Key.NumPad9
                 || Array.IndexOf(OtherKeys, Key) >= 0)));
 
-    private static string DisplayName(Key key) => key switch
+    private static string DisplayName(Key key, bool zh) => key switch
     {
-        Key.Space => "空格",
+        Key.Space => zh ? "空格" : "Space",
         Key.Back => "Backspace",
         >= Key.D0 and <= Key.D9 => ((int)(key - Key.D0)).ToString(CultureInfo.InvariantCulture),
         Key.Oem3 => "`",
@@ -50,14 +50,16 @@ internal readonly record struct Hotkey(ModifierKeys Modifiers, Key Key)
         _ => key.ToString(),
     };
 
-    public override string ToString()
+    public override string ToString() => ToString(zh: true);
+
+    public string ToString(bool zh)
     {
         var parts = new List<string>();
         foreach (var (modifier, label) in ModifierOptions)
         {
             if ((Modifiers & modifier) != 0) parts.Add(label);
         }
-        parts.Add(DisplayName(Key));
+        parts.Add(DisplayName(Key, zh));
         return string.Join(" + ", parts);
     }
 

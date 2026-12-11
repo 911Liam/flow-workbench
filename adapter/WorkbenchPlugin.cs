@@ -10,6 +10,7 @@ using System.Text;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Threading;
 using Flow.Launcher.Plugin;
 
@@ -20,7 +21,9 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
 {
     private const string Icon = "workbench.png";
     private readonly object _gate = new();
-    private readonly string _hotkeyPath;
+    private string? _hotkeyPath;
+    private string _settingsDirectory = string.Empty;
+    private string _cacheDirectory = string.Empty;
     private PluginInitContext? _context;
     private Process? _workbench;
     private Dispatcher? _dispatcher;
@@ -30,14 +33,19 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
     private HotkeyStatus _hotkeyStatus;
     private bool _disposed;
     private bool _recording;
+    private string _languageSetting = "auto";
     private CultureInfo _culture = CultureInfo.CurrentUICulture;
 
     private enum HotkeyStatus { Starting, Active, Unavailable, Paused, Disabled }
 
-    public WorkbenchPlugin() : this(Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FlowAppWorkbench", "hotkey.txt")) { }
+    public WorkbenchPlugin() { }
 
     internal WorkbenchPlugin(string hotkeyPath) => _hotkeyPath = hotkeyPath;
+
+    private static string ResolveDirectory(string? preferred, Environment.SpecialFolder fallbackRoot) =>
+        !string.IsNullOrWhiteSpace(preferred)
+            ? preferred
+            : Path.Combine(Environment.GetFolderPath(fallbackRoot), "FlowAppWorkbench");
 
     private string ExecutableName => $"FlowAppWorkbench.Web.{_context!.CurrentPluginMetadata.Version}.exe";
 
@@ -48,6 +56,14 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
         {
             _context = context;
             _dispatcher = dispatcher;
+            _settingsDirectory = ResolveDirectory(
+                context.CurrentPluginMetadata.PluginSettingsDirectoryPath,
+                Environment.SpecialFolder.ApplicationData);
+            _cacheDirectory = ResolveDirectory(
+                context.CurrentPluginMetadata.PluginCacheDirectoryPath,
+                Environment.SpecialFolder.LocalApplicationData);
+            _hotkeyPath ??= Path.Combine(_settingsDirectory, "hotkey.txt");
+            _languageSetting = WorkbenchSettings.Load(RulesPath).Language;
             try
             {
                 _hotkey = Hotkey.Load(_hotkeyPath);
@@ -63,15 +79,107 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
 
     public Control CreateSettingPanel() => new HotkeySettingsPanel(this);
 
-    public void OnCultureInfoChanged(CultureInfo newCulture) => _culture = newCulture;
+    public void OnCultureInfoChanged(CultureInfo newCulture)
+    {
+        lock (_gate)
+        {
+            _culture = newCulture;
+        }
+        NotifyWorkbenchLanguage();
+        HotkeyStatusChanged?.Invoke();
+        LocaleChanged?.Invoke();
+    }
 
-    public string GetTranslatedPluginTitle() => _culture.TwoLetterISOLanguageName == "zh" ? "应用工作台" : "Flow App Workbench";
+    public string GetTranslatedPluginTitle() => IsZh ? "应用工作台" : "App Workbench";
 
-    public string GetTranslatedPluginDescription() => _culture.TwoLetterISOLanguageName == "zh"
+    public string GetTranslatedPluginDescription() => IsZh
         ? "浏览 Windows 应用，支持拼音搜索、使用频次排序和自定义启动热键"
-        : "Browse Windows apps with pinyin search, usage ranking and a configurable hotkey.";
+        : "Browse Windows apps with pinyin/initials search, usage ranking, and customizable categories.";
+
+    internal string SettingsDirectory => string.IsNullOrWhiteSpace(_settingsDirectory)
+        ? ResolveDirectory(null, Environment.SpecialFolder.ApplicationData)
+        : _settingsDirectory;
+
+    internal string RulesPath => Path.Combine(SettingsDirectory, "rules.json");
+
+    internal bool IsZh
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return I18n.IsZh(_languageSetting, _culture);
+            }
+        }
+    }
 
     internal event Action? HotkeyStatusChanged;
+    internal event Action? LocaleChanged;
+
+    internal void SetLanguageSetting(string language)
+    {
+        string normalized = I18n.NormalizeLanguageSetting(language);
+        lock (_gate)
+        {
+            if (string.Equals(_languageSetting, normalized, StringComparison.Ordinal)) return;
+            _languageSetting = normalized;
+        }
+        HotkeyStatusChanged?.Invoke();
+        LocaleChanged?.Invoke();
+    }
+
+    private void NotifyWorkbenchLanguage()
+    {
+        lock (_gate)
+        {
+            if (_disposed || _workbench is not { HasExited: false } process) return;
+            string code = _culture.TwoLetterISOLanguageName.Equals("zh", StringComparison.OrdinalIgnoreCase)
+                ? "zh"
+                : "en";
+            try
+            {
+                process.StandardInput.WriteLine($"lang:{code}");
+                process.StandardInput.Flush();
+            }
+            catch (Exception error) when (error is IOException or InvalidOperationException)
+            {
+                _context?.API.LogException(nameof(WorkbenchPlugin), "Failed to sync workbench language", error);
+            }
+        }
+    }
+
+    internal bool NotifyWorkbenchRefresh()
+    {
+        lock (_gate)
+        {
+            if (_disposed || _workbench is not { HasExited: false } process) return false;
+            try
+            {
+                process.StandardInput.WriteLine("refresh");
+                process.StandardInput.Flush();
+                return true;
+            }
+            catch (Exception error) when (error is IOException or InvalidOperationException)
+            {
+                _context?.API.LogException(nameof(WorkbenchPlugin), "通知工作台刷新失败", error);
+                return false;
+            }
+        }
+    }
+
+    internal string? OpenPathInShell(string path)
+    {
+        bool zh = IsZh;
+        try
+        {
+            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+            return null;
+        }
+        catch (Exception error) when (error is Win32Exception or IOException or InvalidOperationException)
+        {
+            return I18n.T(zh, $"无法打开路径：{error.Message}", $"Unable to open path: {error.Message}");
+        }
+    }
 
     internal void SetRecording(bool recording)
     {
@@ -87,14 +195,19 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
     {
         lock (_gate)
         {
+            bool zh = I18n.IsZh(_languageSetting, _culture);
+            string keyText = _hotkey.ToString(zh);
             return _hotkeyStatus switch
             {
-                HotkeyStatus.Active => $"启动热键 · {_hotkey}",
-                HotkeyStatus.Paused => $"游戏模式已暂停热键 · {_hotkey}",
-                HotkeyStatus.Disabled => $"启用插件后注册热键 · {_hotkey}",
-                HotkeyStatus.Unavailable when _globalHotkey is not null => $"热键 {_hotkey} 已被占用或由系统保留",
-                HotkeyStatus.Unavailable => "启动热键暂不可用",
-                _ => "正在准备启动热键",
+                HotkeyStatus.Active => I18n.T(zh, $"启动热键 · {keyText}", $"Launch hotkey · {keyText}"),
+                HotkeyStatus.Paused => I18n.T(zh, $"游戏模式已暂停热键 · {keyText}", $"Paused in Game Mode · {keyText}"),
+                HotkeyStatus.Disabled => I18n.T(zh, $"启用插件后注册热键 · {keyText}", $"Enable plugin to register · {keyText}"),
+                HotkeyStatus.Unavailable when _globalHotkey is not null => I18n.T(
+                    zh,
+                    $"热键 {keyText} 已被占用或由系统保留",
+                    $"Hotkey {keyText} is already in use or reserved by Windows"),
+                HotkeyStatus.Unavailable => I18n.T(zh, "启动热键暂不可用", "Launch hotkey is unavailable"),
+                _ => I18n.T(zh, "正在准备启动热键", "Preparing launch hotkey"),
             };
         }
     }
@@ -152,22 +265,32 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
 
     internal string? SaveHotkey(Hotkey hotkey)
     {
-        if (!hotkey.IsValid) return "请选择组合键，或单独使用功能键。";
+        bool zh = IsZh;
+        if (!hotkey.IsValid)
+            return I18n.T(zh, "请选择组合键，或单独使用功能键。", "Please use a modifier + key, or a standalone function key.");
+        string hotkeyPath = _hotkeyPath ?? Path.Combine(
+            ResolveDirectory(_settingsDirectory, Environment.SpecialFolder.ApplicationData),
+            "hotkey.txt");
+        string keyText = hotkey.ToString(zh);
         lock (_gate)
         {
-            if (_disposed || _globalHotkey is not { } registration) return "启动热键暂不可用。";
+            if (_disposed || _globalHotkey is not { } registration)
+                return I18n.T(zh, "启动热键暂不可用。", "Launch hotkey is unavailable.");
             try
             {
                 if (PauseReason() is { } reason)
                 {
                     registration.Release();
-                    hotkey.Save(_hotkeyPath);
+                    hotkey.Save(hotkeyPath);
                     _hotkeyStatus = reason;
                 }
                 else
                 {
-                    if (!registration.TrySet(hotkey, () => hotkey.Save(_hotkeyPath)))
-                        return $"无法注册 {hotkey}。这组按键可能已被占用或由系统保留。";
+                    if (!registration.TrySet(hotkey, () => hotkey.Save(hotkeyPath)))
+                        return I18n.T(
+                            zh,
+                            $"无法注册 {keyText}。这组按键可能已被占用或由系统保留。",
+                            $"Unable to register {keyText}. It may already be in use or reserved by Windows.");
                     _hotkeyStatus = HotkeyStatus.Active;
                 }
                 _hotkey = hotkey;
@@ -175,7 +298,7 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
                 _context?.API.LogException(nameof(WorkbenchPlugin), "保存启动热键失败", error);
-                return $"无法保存到 {_hotkeyPath}。";
+                return I18n.T(zh, $"无法保存到 {hotkeyPath}。", $"Unable to save to {hotkeyPath}.");
             }
         }
         HotkeyStatusChanged?.Invoke();
@@ -184,17 +307,25 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
 
     public List<Result> Query(Query query)
     {
+        bool zh = IsZh;
         string subtitle;
         lock (_gate)
         {
             subtitle = _workbench is null || _workbench.HasExited
-                ? "工作台尚未启动，回车打开"
-                : $"{DescribeHotkey()} · 回车打开";
+                ? I18n.T(zh, "工作台尚未启动，回车打开", "Workbench is not running yet, press Enter to open")
+                : I18n.T(zh, $"{DescribeHotkey()} · 回车打开", $"{DescribeHotkey()} · Press Enter to open");
         }
 
         return new List<Result>
         {
-            new Result { Title = "打开应用工作台", SubTitle = subtitle, IcoPath = Icon, Score = 100, Action = _ => SendWindowCommand("show") }
+            new Result
+            {
+                Title = I18n.T(zh, "打开应用工作台", "Open App Workbench"),
+                SubTitle = subtitle,
+                IcoPath = Icon,
+                Score = 100,
+                Action = _ => SendWindowCommand("show"),
+            }
         };
     }
 
@@ -223,7 +354,11 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
                 }
             }
         }
-        _context?.API.ShowMsg("应用工作台启动失败", $"请检查插件目录中的 {ExecutableName}。", Icon);
+        bool zh = IsZh;
+        _context?.API.ShowMsg(
+            I18n.T(zh, "应用工作台启动失败", "Failed to start App Workbench"),
+            I18n.T(zh, $"请检查插件目录中的 {ExecutableName}。", $"Please check {ExecutableName} in the plugin folder."),
+            Icon);
         return false;
     }
 
@@ -250,6 +385,13 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
                 StandardOutputEncoding = Encoding.UTF8,
             };
             start.Environment["FLOW_WORKBENCH_HOST_PID"] = Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            start.Environment["FLOW_WORKBENCH_LANG"] = _culture.TwoLetterISOLanguageName.Equals("zh", StringComparison.OrdinalIgnoreCase)
+                ? "zh"
+                : "en";
+            if (!string.IsNullOrWhiteSpace(_settingsDirectory))
+                start.Environment["FLOW_WORKBENCH_SETTINGS_DIR"] = _settingsDirectory;
+            if (!string.IsNullOrWhiteSpace(_cacheDirectory))
+                start.Environment["FLOW_WORKBENCH_CACHE_DIR"] = _cacheDirectory;
             _workbench = Process.Start(start);
             if (_workbench is null)
                 return false;
@@ -277,7 +419,10 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
                     {
                         IPublicAPI? api;
                         lock (_gate) api = !_disposed && process == _workbench ? _context?.API : null;
-                        api?.OpenSettingDialog();
+                        if (api is null) return;
+                        api.OpenSettingDialog();
+                        FocusSettingWindow();
+                        _ = dispatcher.InvokeAsync(FocusSettingWindow, DispatcherPriority.ApplicationIdle);
                     });
                 }
                 else if (message.StartsWith("error:", StringComparison.Ordinal))
@@ -330,7 +475,63 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
         }
     }
 
+    private static void FocusSettingWindow()
+    {
+        var app = Application.Current;
+        if (app is null) return;
+
+        Window? settingWindow = null;
+        foreach (Window win in app.Windows)
+        {
+            if (string.Equals(win.GetType().Name, "SettingWindow", StringComparison.Ordinal))
+            {
+                settingWindow = win;
+                break;
+            }
+            if (settingWindow is null
+                && win != app.MainWindow
+                && win.GetType().Name.Contains("Setting", StringComparison.OrdinalIgnoreCase))
+            {
+                settingWindow = win;
+            }
+        }
+        if (settingWindow is null) return;
+
+        if (settingWindow.WindowState == WindowState.Minimized)
+            settingWindow.WindowState = WindowState.Normal;
+
+        IntPtr hwnd = new WindowInteropHelper(settingWindow).Handle;
+        if (hwnd != IntPtr.Zero)
+        {
+            if (IsIconic(hwnd))
+                _ = ShowWindow(hwnd, SwRestore);
+            _ = BringWindowToTop(hwnd);
+            _ = SetForegroundWindow(hwnd);
+        }
+
+        _ = settingWindow.Activate();
+        _ = settingWindow.Focus();
+    }
+
+    private const int SwRestore = 9;
+
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool AllowSetForegroundWindow(int processId);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsIconic(IntPtr hWnd);
 }

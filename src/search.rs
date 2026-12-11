@@ -157,46 +157,164 @@ impl SearchQuery {
     }
 }
 
-/// Map the matched spelling back to character positions in the displayed name.
-pub fn highlight(name: &str, query: &str) -> Vec<usize> {
-    let query = compact(query);
-    if query.is_empty() {
-        return Vec::new();
+#[derive(Default)]
+struct HighlightTrack {
+    text: String,
+    map: Vec<usize>,
+}
+
+impl HighlightTrack {
+    fn push(&mut self, segment: &str, char_index: usize) {
+        self.text.push_str(segment);
+        self.map.extend(std::iter::repeat_n(char_index, segment.len()));
     }
-    let mut direct = String::new();
-    let mut full = String::new();
-    let mut initials = String::new();
-    let mut maps = [Vec::new(), Vec::new(), Vec::new()];
-    for (index, ch) in name
-        .chars()
-        .enumerate()
-        .filter(|(_, ch)| ch.is_alphanumeric())
-    {
-        let literal = ch.to_lowercase().to_string();
-        let pinyin = ch.to_pinyin().map(|value| value.plain().replace('ü', "v"));
-        let spelling = pinyin.as_deref().unwrap_or(&literal);
-        let initial: String = if pinyin.is_some() {
-            spelling.chars().take(1).collect()
-        } else {
-            literal.clone()
-        };
-        for ((text, map), segment) in [&mut direct, &mut full, &mut initials]
-            .into_iter()
-            .zip(&mut maps)
-            .zip([literal.as_str(), spelling, &initial])
-        {
-            text.push_str(segment);
-            map.extend(std::iter::repeat_n(index, segment.len()));
+
+    fn hits_for_bytes(&self, start: usize, end: usize) -> Vec<usize> {
+        let mut hits = self.map[start..end].to_vec();
+        hits.sort_unstable();
+        hits.dedup();
+        hits
+    }
+}
+
+fn subsequence_hits(query: &str, track: &HighlightTrack) -> Option<Vec<usize>> {
+    let mut query_chars = query.chars();
+    let mut target = query_chars.next()?;
+    let mut hits = Vec::new();
+    for (byte_offset, ch) in track.text.char_indices() {
+        if ch == target {
+            hits.push(track.map[byte_offset]);
+            match query_chars.next() {
+                Some(next) => target = next,
+                None => {
+                    hits.sort_unstable();
+                    hits.dedup();
+                    return Some(hits);
+                }
+            }
         }
     }
-    for (value, map) in [direct, full, initials].into_iter().zip(maps) {
-        if let Some(offset) = value.find(&query) {
-            let mut hits = map[offset..offset + query.len()].to_vec();
-            hits.dedup();
+    None
+}
+
+/// Map the matched spelling back to character positions in the displayed name.
+pub fn highlight(name: &str, query: &str) -> Vec<usize> {
+    let compact_query = compact(query);
+    if compact_query.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<_> = name.chars().collect();
+    let mut direct = HighlightTrack::default();
+    let mut full = HighlightTrack::default();
+    let mut pinyin_initials = HighlightTrack::default();
+    let mut mixed_initials = HighlightTrack::default();
+    let mut word_initials = HighlightTrack::default();
+    let mut words = Vec::new();
+    let mut current_word = HighlightTrack::default();
+
+    for (index, &ch) in chars.iter().enumerate() {
+        let previous = index.checked_sub(1).map(|prev| chars[prev]);
+        let boundary = ch.is_ascii_uppercase()
+            && previous.is_some_and(|prev| {
+                prev.is_ascii_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_ascii_uppercase()
+                        && chars.get(index + 1).is_some_and(char::is_ascii_lowercase))
+            });
+        let reading = ch.to_pinyin();
+        if (boundary || !ch.is_alphanumeric() || reading.is_some()) && !current_word.text.is_empty()
+        {
+            words.push(std::mem::take(&mut current_word));
+        }
+        if let Some(reading) = reading {
+            let plain = reading.plain().replace('ü', "v");
+            let initial: String = plain.chars().take(1).collect();
+            full.push(&plain, index);
+            pinyin_initials.push(&initial, index);
+            mixed_initials.push(&initial, index);
+        } else if ch.is_alphanumeric() {
+            let literal: String = ch.to_lowercase().collect();
+            if current_word.text.is_empty() {
+                pinyin_initials.push(&literal, index);
+                word_initials.push(&literal, index);
+            }
+            direct.push(&literal, index);
+            full.push(&literal, index);
+            mixed_initials.push(&literal, index);
+            current_word.push(&literal, index);
+        }
+    }
+    if !current_word.text.is_empty() {
+        words.push(current_word);
+    }
+
+    let tracks = [
+        &direct,
+        &full,
+        &mixed_initials,
+        &pinyin_initials,
+        &word_initials,
+    ];
+    for track in tracks {
+        if let Some(offset) = track.text.find(&compact_query) {
+            return track.hits_for_bytes(offset, offset + compact_query.len());
+        }
+    }
+
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(compact)
+        .filter(|term| !term.is_empty())
+        .collect();
+    if terms.len() > 1 {
+        let mut combined = Vec::new();
+        let mut matched_all = true;
+        for term in &terms {
+            if let Some(mut hits) = tracks.iter().find_map(|track| {
+                track
+                    .text
+                    .find(term.as_str())
+                    .map(|offset| track.hits_for_bytes(offset, offset + term.len()))
+            }) {
+                combined.append(&mut hits);
+            } else {
+                matched_all = false;
+                break;
+            }
+        }
+        if matched_all {
+            combined.sort_unstable();
+            combined.dedup();
+            return combined;
+        }
+    }
+
+    let length = compact_query.chars().count();
+    if length >= 3 {
+        if let Some(hits) = subsequence_hits(&compact_query, &direct)
+            .or_else(|| subsequence_hits(&compact_query, &full))
+        {
             return hits;
         }
     }
-    Vec::new()
+
+    let budget = match length {
+        4..=6 => 1,
+        7..=40 => 2,
+        _ => return Vec::new(),
+    };
+    let mut best: Option<(usize, Vec<usize>)> = None;
+    for track in [&direct, &full].into_iter().chain(words.iter()) {
+        if let Some((distance, end)) = typo_match(&compact_query, &track.text, length, budget) {
+            if best
+                .as_ref()
+                .is_none_or(|(best_distance, _)| distance < *best_distance)
+            {
+                best = Some((distance, track.hits_for_bytes(0, end)));
+            }
+        }
+    }
+    best.map_or_else(Vec::new, |(_, hits)| hits)
 }
 pub fn weighted_score(text_score: u32, launches: u32) -> u32 {
     // A logarithmic bonus breaks close matches without promoting unrelated apps.
@@ -215,7 +333,7 @@ fn is_subsequence(query: &str, candidate: &str) -> bool {
     query.chars().all(|ch| candidate.any(|value| value == ch))
 }
 
-fn typo_distance(query: &str, candidate: &str, length: usize, budget: usize) -> Option<usize> {
+fn typo_match(query: &str, candidate: &str, length: usize, budget: usize) -> Option<(usize, usize)> {
     let count = candidate.chars().count();
     if count < length - budget {
         return None;
@@ -228,9 +346,15 @@ fn typo_distance(query: &str, candidate: &str, length: usize, budget: usize) -> 
         .enumerate()
         .skip(length - budget)
         .take(budget * 2 + 1)
-        .map(|(_, end)| osa_distance(query, &candidate[..end]))
-        .filter(|distance| *distance <= budget)
-        .min()
+        .filter_map(|(_, end)| {
+            let distance = osa_distance(query, &candidate[..end]);
+            (distance <= budget).then_some((distance, end))
+        })
+        .min_by_key(|&(distance, end)| (distance, end.abs_diff(query.len())))
+}
+
+fn typo_distance(query: &str, candidate: &str, length: usize, budget: usize) -> Option<usize> {
+    typo_match(query, candidate, length, budget).map(|(distance, _)| distance)
 }
 
 #[cfg(test)]
@@ -245,6 +369,23 @@ mod tests {
             highlight("Visual Studio Code", "studio"),
             [7, 8, 9, 10, 11, 12]
         );
+    }
+
+    #[test]
+    fn highlights_subsequence_typo_initials_and_multi_term_matches() {
+        assert_eq!(highlight("Microsoft Edge", "code"), [2, 4, 11, 13]);
+        assert_eq!(highlight("ToDesk", "code"), [0, 1, 2, 3]);
+        assert_eq!(highlight("PowerShell", "ps"), [0, 5]);
+        assert_eq!(highlight("Visual Studio Code", "vsc"), [0, 7, 14]);
+        assert_eq!(
+            highlight("Visual Studio Code", "visual code"),
+            [0, 1, 2, 3, 4, 5, 14, 15, 16, 17]
+        );
+        assert_eq!(
+            highlight("Google Chrome", "chorme"),
+            [7, 8, 9, 10, 11, 12]
+        );
+        assert_eq!(highlight("微信", "wexin"), [0, 1]);
     }
     #[test]
     fn searches_pinyin_initials_and_mixed_names() {

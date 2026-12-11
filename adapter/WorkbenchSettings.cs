@@ -37,6 +37,7 @@ internal sealed class WorkbenchSettings
     public bool CollapseSameDirectory { get; set; } = true;
     public List<string> KeepAllInDirectories { get; set; } = [];
     public string Language { get; set; } = "auto";
+    public string Theme { get; set; } = "auto";
     public bool ShowInboxApps { get; set; } = true;
     public bool HideOnLaunch { get; set; } = true;
     public bool HideOnBlur { get; set; } = true;
@@ -108,6 +109,8 @@ internal sealed class WorkbenchSettings
             {
                 if (TryGetString(workbench, "language") is { } lang)
                     settings.Language = I18n.NormalizeLanguageSetting(lang);
+                if (TryGetString(workbench, "theme") is { } theme)
+                    settings.Theme = NormalizeThemeSetting(theme);
                 settings.ShowInboxApps = TryGetBool(workbench, "showInboxApps") ?? settings.ShowInboxApps;
                 settings.HideOnLaunch = TryGetBool(workbench, "hideOnLaunch") ?? settings.HideOnLaunch;
                 settings.HideOnBlur = TryGetBool(workbench, "hideOnBlur") ?? settings.HideOnBlur;
@@ -125,7 +128,7 @@ internal sealed class WorkbenchSettings
         return settings;
     }
 
-    public void Save(string rulesPath)
+    public void Save(string rulesPath, string? removedCategory = null)
     {
         JsonObject root = TryReadExistingRoot(rulesPath) ?? new JsonObject
         {
@@ -142,6 +145,19 @@ internal sealed class WorkbenchSettings
         if (categories.Count == 0)
             categories.Add(DefaultCategory);
         root["categories"] = categories;
+
+        if (!string.IsNullOrWhiteSpace(removedCategory) && root["categoryRules"] is JsonArray categoryRules)
+        {
+            for (int i = categoryRules.Count - 1; i >= 0; i--)
+            {
+                if (categoryRules[i] is JsonObject rule
+                    && TryGetString(rule, "category") is { } ruleCategory
+                    && string.Equals(ruleCategory.Trim(), removedCategory.Trim(), StringComparison.Ordinal))
+                {
+                    categoryRules.RemoveAt(i);
+                }
+            }
+        }
 
         if (!root.ContainsKey("defaultCategory"))
             root["defaultCategory"] = DefaultCategory;
@@ -165,6 +181,7 @@ internal sealed class WorkbenchSettings
 
         var workbench = root["workbench"] as JsonObject ?? new JsonObject();
         workbench["language"] = I18n.NormalizeLanguageSetting(Language);
+        workbench["theme"] = NormalizeThemeSetting(Theme);
         workbench["showInboxApps"] = ShowInboxApps;
         workbench["hideOnLaunch"] = HideOnLaunch;
         workbench["hideOnBlur"] = HideOnBlur;
@@ -192,6 +209,14 @@ internal sealed class WorkbenchSettings
         string trimmed = value?.Trim() ?? string.Empty;
         return !string.IsNullOrEmpty(trimmed) && trimmed != "auto" && trimmed != "全部分类";
     }
+
+    public static string NormalizeThemeSetting(string? raw) =>
+        (raw ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "light" => "light",
+            "dark" => "dark",
+            _ => "auto",
+        };
 
     private static JsonObject? TryReadExistingRoot(string rulesPath)
     {

@@ -143,6 +143,7 @@ internal sealed class HotkeySettingsPanel : UserControl
         var combo = new ComboBox
         {
             MinWidth = 200,
+            Margin = new Thickness(0, 0, 18, 0),
             ItemsSource = choices,
             SelectedItem = choices.FirstOrDefault(c => c.Value == _settings.Language) ?? choices[0],
         };
@@ -155,6 +156,35 @@ internal sealed class HotkeySettingsPanel : UserControl
             _plugin.SetLanguageSetting(choice.Value);
         };
         row.Children.Add(combo);
+
+        row.Children.Add(new TextBlock
+        {
+            Text = I18n.T(zh, "外观主题：", "Theme: "),
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0),
+        });
+
+        var themeChoices = new[]
+        {
+            new StringChoice("auto", I18n.T(zh, "跟随系统（自动）", "Follow System (Auto)")),
+            new StringChoice("light", I18n.T(zh, "浅色", "Light")),
+            new StringChoice("dark", I18n.T(zh, "深色", "Dark")),
+        };
+        var themeCombo = new ComboBox
+        {
+            MinWidth = 150,
+            ItemsSource = themeChoices,
+            SelectedItem = themeChoices.FirstOrDefault(c => c.Value == _settings.Theme) ?? themeChoices[0],
+        };
+        themeCombo.SelectionChanged += (_, _) =>
+        {
+            if (_initializing || themeCombo.SelectedItem is not StringChoice choice) return;
+            if (string.Equals(_settings.Theme, choice.Value, StringComparison.Ordinal)) return;
+            _settings.Theme = choice.Value;
+            PersistAndRefresh(I18n.T(_plugin.IsZh, "已切换外观主题", "Theme updated"));
+        };
+        row.Children.Add(themeCombo);
     }
 
     private void BuildHotkeySection(StackPanel root, bool zh)
@@ -462,10 +492,11 @@ internal sealed class HotkeySettingsPanel : UserControl
                 _statusText.Text = I18n.T(zh, $"兜底分类「{defLabel}」不可删除。", $"Default category \"{defLabel}\" cannot be deleted.");
                 return;
             }
+            string removed = _settings.Categories[idx];
             _settings.Categories.RemoveAt(idx);
             ReloadCategoryList();
             SyncButtons();
-            PersistAndRefresh(I18n.T(zh, "已删除分类", "Deleted category"));
+            PersistAndRefresh(I18n.T(zh, "已删除分类", "Deleted category"), removed);
         };
         resetCat.Click += (_, _) =>
         {
@@ -614,13 +645,13 @@ internal sealed class HotkeySettingsPanel : UserControl
         return combo;
     }
 
-    private void PersistAndRefresh(string message)
+    private void PersistAndRefresh(string message, string? removedCategory = null)
     {
         if (_initializing) return;
         bool zh = _plugin.IsZh;
         try
         {
-            _settings.Save(_plugin.RulesPath);
+            _settings.Save(_plugin.RulesPath, removedCategory);
             _refreshPending = true;
             _refreshTimer.Stop();
             _refreshTimer.Start();

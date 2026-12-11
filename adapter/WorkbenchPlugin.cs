@@ -26,6 +26,7 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
     private string _cacheDirectory = string.Empty;
     private PluginInitContext? _context;
     private Process? _workbench;
+    private ProcessJob? _workbenchJob;
     private Dispatcher? _dispatcher;
     private DispatcherTimer? _hotkeyTimer;
     private GlobalHotkey? _globalHotkey;
@@ -56,6 +57,7 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
         {
             _context = context;
             _dispatcher = dispatcher;
+            _culture = CultureInfo.CurrentUICulture;
             _settingsDirectory = ResolveDirectory(
                 context.CurrentPluginMetadata.PluginSettingsDirectoryPath,
                 Environment.SpecialFolder.ApplicationData);
@@ -90,9 +92,19 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
         LocaleChanged?.Invoke();
     }
 
-    public string GetTranslatedPluginTitle() => IsZh ? "应用工作台" : "App Workbench";
+    private bool IsZhForCurrentUiCulture()
+    {
+        var current = CultureInfo.CurrentUICulture;
+        lock (_gate)
+        {
+            _culture = current;
+            return I18n.IsZh(_languageSetting, current);
+        }
+    }
 
-    public string GetTranslatedPluginDescription() => IsZh
+    public string GetTranslatedPluginTitle() => IsZhForCurrentUiCulture() ? "应用工作台" : "App Workbench";
+
+    public string GetTranslatedPluginDescription() => IsZhForCurrentUiCulture()
         ? "浏览 Windows 应用，支持拼音搜索、使用频次排序和自定义启动热键"
         : "Browse Windows apps with pinyin/initials search, usage ranking, and customizable categories.";
 
@@ -371,6 +383,8 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
 
         _workbench?.Dispose();
         _workbench = null;
+        _workbenchJob?.Dispose();
+        _workbenchJob = null;
         string directory = _context.CurrentPluginMetadata.PluginDirectory;
         try
         {
@@ -392,9 +406,18 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
                 start.Environment["FLOW_WORKBENCH_SETTINGS_DIR"] = _settingsDirectory;
             if (!string.IsNullOrWhiteSpace(_cacheDirectory))
                 start.Environment["FLOW_WORKBENCH_CACHE_DIR"] = _cacheDirectory;
+            string dataDir = _context.API.GetDataDirectory();
+            if (!string.IsNullOrWhiteSpace(dataDir))
+                start.Environment["FLOW_WORKBENCH_FLOW_SETTINGS"] = Path.Combine(dataDir, "Settings", "Settings.json");
             _workbench = Process.Start(start);
             if (_workbench is null)
                 return false;
+
+            var job = ProcessJob.TryCreate();
+            if (job is not null && job.TryAssign(_workbench))
+                _workbenchJob = job;
+            else
+                job?.Dispose();
 
             _ = ReadWorkbenchMessages(_workbench);
             return true;
@@ -425,6 +448,17 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
                         _ = dispatcher.InvokeAsync(FocusSettingWindow, DispatcherPriority.ApplicationIdle);
                     });
                 }
+                else if (message == "toggleGameMode" && _dispatcher is { HasShutdownStarted: false } gameDispatcher)
+                {
+                    _ = gameDispatcher.InvokeAsync(() =>
+                    {
+                        IPublicAPI? api;
+                        lock (_gate) api = !_disposed && process == _workbench ? _context?.API : null;
+                        if (api is null) return;
+                        api.ToggleGameMode();
+                        SyncHotkey();
+                    });
+                }
                 else if (message.StartsWith("error:", StringComparison.Ordinal))
                 {
                     _context?.API.LogError(nameof(WorkbenchPlugin), message);
@@ -439,29 +473,58 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
 
     public void Dispose()
     {
+        Process? process;
+        ProcessJob? job;
         lock (_gate)
         {
             _disposed = true;
-            if (_workbench is { } process)
-            {
-                try
-                {
-                    process.StandardInput.Close();
-                }
-                catch (IOException)
-                {
-                    // The workbench already closed its pipe.
-                }
-                finally
-                {
-                    process.Dispose();
-                    _workbench = null;
-                }
-            }
+            process = _workbench;
+            _workbench = null;
+            job = _workbenchJob;
+            _workbenchJob = null;
         }
+        ShutdownWorkbench(process, job);
         if (_dispatcher is not { HasShutdownStarted: false } dispatcher) return;
         if (dispatcher.CheckAccess()) StopHotkeys();
         else _ = dispatcher.InvokeAsync(StopHotkeys);
+    }
+
+    private static void ShutdownWorkbench(Process? process, ProcessJob? job)
+    {
+        if (process is not null)
+        {
+            try
+            {
+                process.StandardInput.Close();
+            }
+            catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException)
+            {
+                // The workbench already closed its pipe.
+            }
+
+            try
+            {
+                if (!process.WaitForExit(1200) && !process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                    _ = process.WaitForExit(1000);
+                }
+            }
+            catch (Exception error) when (error is InvalidOperationException or Win32Exception or NotSupportedException)
+            {
+                // The process has already exited.
+            }
+            finally
+            {
+                process.Dispose();
+            }
+        }
+
+        if (job is not null)
+        {
+            job.WaitForEmptyOrTerminate(gracefulTimeoutMs: 300, terminateTimeoutMs: 1500);
+            job.Dispose();
+        }
     }
 
     private void StopHotkeys()

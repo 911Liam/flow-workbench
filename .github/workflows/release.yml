@@ -44,17 +44,23 @@ jobs:
       - name: Test Rust code
         run: cargo test --locked
 
-      - name: Fetch Flow Launcher 2.1.4 host assemblies
+      - name: Fetch minimum supported Flow Launcher host assemblies
         shell: pwsh
         run: |
-          $archive = Join-Path $env:RUNNER_TEMP 'FlowLauncher-2.1.4-full.nupkg'
-          $url = 'https://github.com/Flow-Launcher/Flow.Launcher/releases/download/v2.1.4/FlowLauncher-2.1.4-full.nupkg'
+          $hostVersion = '2.0.0'
+          $manifest = Get-Content -Raw -LiteralPath plugin.json.in | ConvertFrom-Json
+          if ($manifest.MinimumAppVersion -cne $hostVersion) {
+            throw 'The plugin minimum version must match the host used for the build.'
+          }
+          $archiveName = "FlowLauncher-$hostVersion-full.nupkg"
+          $archive = Join-Path $env:RUNNER_TEMP $archiveName
+          $url = "https://github.com/Flow-Launcher/Flow.Launcher/releases/download/v$hostVersion/$archiveName"
           curl.exe --fail --silent --show-error --location --retry 3 --output $archive $url
           if ($LASTEXITCODE -ne 0) { throw 'Flow Launcher download failed.' }
-          if ((Get-FileHash -LiteralPath $archive).Hash -ne 'DBA6326C0A71AE1ADA60FF01AEC379C17195A745429EC0C6558A9D33797612DC') {
+          if ((Get-FileHash -LiteralPath $archive).Hash -ne '99DC5101B6EAAE2BEB06F2E29E3D78A78D72508A2ADCF90C4ACD41C9A73BFE1E') {
             throw 'Flow Launcher package checksum mismatch.'
           }
-          $destination = Join-Path $env:RUNNER_TEMP 'flow-2.1.4'
+          $destination = Join-Path $env:RUNNER_TEMP "flow-$hostVersion"
           [IO.Compression.ZipFile]::ExtractToDirectory($archive, $destination)
           "FLOW_INSTALL_DIR=$(Join-Path $destination 'lib/net9.0')" >> $env:GITHUB_ENV
 

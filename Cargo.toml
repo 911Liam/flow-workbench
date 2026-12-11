@@ -1,6 +1,6 @@
 [package]
 name = "flow-app-workbench"
-version = "0.6.7"
+version = "0.6.9"
 edition = "2021"
 publish = false
 

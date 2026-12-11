@@ -5,8 +5,10 @@
 <h1 align="center">Flow App Workbench（应用工作台）</h1>
 
 <p align="center">
-  为 <a href="https://github.com/Flow-Launcher/Flow.Launcher">Flow Launcher</a> 打造的图标网格应用工作台插件，支持中文拼音搜索、使用频次排序、智能去重与可视化设置。
+  在 <a href="https://github.com/Flow-Launcher/Flow.Launcher">Flow Launcher</a> 里，把已安装和便携软件放进同一个应用网格，按分类浏览，收藏常用应用，并自动过滤重复或杂项入口。
 </p>
+
+<p align="center">Browse installed and portable Windows apps in a customizable grid with categories, favorites, and Pinyin search. Type <code>apps</code> in Flow Launcher to open it.</p>
 
 <p align="center">
   <a href="https://github.com/Flow-Launcher/Flow.Launcher"><img src="https://img.shields.io/badge/Flow%20Launcher-2.0.0+-blue" alt="Flow Launcher 2.0.0+" /></a>
@@ -25,10 +27,21 @@
 
 忘记应用全称时，按 **`Ctrl + Shift + 空格`** 呼出应用工作台，在图标网格里直接挑选；记得几个字或拼音首字母，输入即可秒找并按 `Enter` 启动。页面资源已随插件打包，完全本地运行。
 
+## 界面预览
+
+按分类浏览已安装应用，也可以切到常用和收藏。
+
+![应用网格、分类标签与收藏入口](docs/screenshots/app-grid.png)
+
+输入 `vsc` 后，Visual Studio Code 排在首位，匹配的字母会高亮。
+
+![输入 vsc 搜索 Visual Studio Code](docs/screenshots/search-results.png)
+
 ## ✨ 核心特性
 
 - **图标网格与全局热键**：默认 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Space</kbd> 一键打开或收起，支持自定义热键与 Flow 游戏模式自动暂停/恢复；也可在 Flow 搜索框输入 `apps` 或 `工作台` 打开。
 - **中文拼音与模糊搜索**：支持中文、拼音全拼、拼音首字母、英文驼峰缩写、子序列及拼写容错，支持字符匹配高亮，并结合启动频次进行对数加权排序。
+- **桌面操作**：支持切换浅色和深色主题，保留近期搜索，并在右键菜单中提供复制路径、以管理员身份启动和 Windows 原生菜单入口。
 - **多来源索引与智能去重**：按需索引 UWP、开始菜单、注册表（App Paths）、桌面快捷方式、自定义便携目录与排除目录；自动隐藏卸载/维护入口、合并 32/64 位启动器及同目录辅助程序。
 - **高效应用整理**：提供常用栏、收藏夹、自动推荐与自定义分类、一键隐藏/恢复抽屉，以及右键直接打开安装位置。
 - **原生 Flow Launcher 体验**：内置可视化设置面板，修改后自动通知工作台重新索引；支持简体中文与 English 随 Flow 切换或手动指定；配置与缓存遵循 Flow 标准目录，卸载且不保留配置时自动清理。
@@ -38,7 +51,7 @@
 | 依赖项 | 要求 | 说明 |
 | --- | --- | --- |
 | 操作系统 | Windows 10 / Windows 11 (x64) | 仅支持 64 位 Windows |
-| Flow Launcher | **`v2.0.0` 及以上** | 需 `.NET 9` 宿主环境，已在 `v2.1.4` 实测验证；不支持基于 `.NET 7` 的 `v1.x` |
+| Flow Launcher | **`v2.0.0` 及以上** | 发布流程使用 `v2.0.0` 的 `.NET 9` 宿主程序集构建 |
 | 运行时 | Microsoft Edge WebView2 Runtime | Windows 11 及新版 Windows 10 通常已预装 |
 
 ## 🚀 安装方式
@@ -84,7 +97,7 @@
 
 在 Flow Launcher 的 **「设置 → 插件 → 应用工作台」** 中可直接配置：
 
-- **界面语言**：跟随 Flow Launcher（自动）、简体中文、English（切换后实时生效）。
+- **界面语言与主题**：语言可跟随 Flow Launcher，或手动选择简体中文、English。主题可跟随系统，或手动选择浅色、深色。
 - **启动热键**：点击「录制热键」按下新组合键，松开主键即保存，按 <kbd>Esc</kbd> 或移开焦点取消；支持一键恢复默认。
 - **索引程序源**：开关 `UWP 应用`、`开始菜单`、`注册表 (App Paths)`、`桌面快捷方式`，添加/移除自定义扫描目录与排除目录。
 - **过滤与体验选项**：隐藏卸载程序与维护入口、同程序主入口去重、同目录主程序折叠、多架构启动器合并、显示 Windows 自带应用、启动/失焦自动收起、多应用保留目录，以及常用栏数量（0–14）与每行列数（5–10）。
@@ -142,8 +155,8 @@ pwsh -File .\package.ps1 -FlowInstallDir 'D:\Tools\FlowLauncher\app-2.1.4'
 
 ### 自动构建与发布
 
-- 向 `main` 提交 PR、推送到 `main` 或手动触发 GitHub Actions 的 **Build and release** 工作流，会自动运行 `cargo test --locked`、拉取 Flow Launcher 2.1.4 宿主程序集构建并校验 ZIP，产物上传至 **Artifacts → windows-x64-package**。
-- 正式发版时，提交并推送同步后的 `Cargo.toml` 与 `Cargo.lock`，再推送与版本号一致的标签（如 `git tag v0.6.9 && git push origin v0.6.9`），校验通过后会自动创建 GitHub Release 并附带安装包。
+- 向 `main` 提交 PR、推送到 `main` 或手动触发 GitHub Actions 的 **Build and release** 工作流，会自动运行 `cargo test --locked`、拉取 Flow Launcher 2.0.0 宿主程序集构建并校验 ZIP，产物上传至 **Artifacts → windows-x64-package**。
+- 正式发版时，提交并推送同步后的 `Cargo.toml` 与 `Cargo.lock`，再推送与版本号一致的标签（如 `git tag v0.6.18 && git push origin v0.6.18`），校验通过后会自动创建 GitHub Release 并附带安装包。
 
 </details>
 

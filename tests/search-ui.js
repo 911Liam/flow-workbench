@@ -88,4 +88,22 @@
   key(field, "i", { ctrlKey: true, altKey: true });
   key(document.getElementById("openFilterDrawerBtn"), "i", { ctrlKey: true });
   window.ipc.postMessage(JSON.stringify({ shortcutsChecked: true }));
+
+  window.workbenchOptions = { incremental: true, virtualThreshold: 100 };
+  const many = Array.from({ length: 5000 }, (_, i) => ({ id: "v" + i, name: "Item " + i, system: false }));
+  window.workbenchEvent("catalog", many);
+  const browse = document.getElementById("userInstalledGrid");
+  const original = browse.firstElementChild;
+  window.workbenchEvent("preferences", { ...state.prefs, favorites: ["v0"] });
+  const retained = original === browse.firstElementChild && !!original.querySelector(".favoriteMark");
+  original.focus();
+  key(original, "ArrowDown");
+  const moved = document.activeElement.dataset.id === "v" + columns;
+  field.focus();
+  window.workbenchOptions.searchMs = 20;
+  input("I");
+  input("Item");
+  enter(field);
+  results(request, "v2", "v3");
+  window.ipc.postMessage(JSON.stringify({ retained, moved, bounded: browse.children.length < 200 }));
 })();

@@ -26,7 +26,6 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
     private string _cacheDirectory = string.Empty;
     private PluginInitContext? _context;
     private Process? _workbench;
-    private ProcessJob? _workbenchJob;
     private Dispatcher? _dispatcher;
     private DispatcherTimer? _hotkeyTimer;
     private GlobalHotkey? _globalHotkey;
@@ -320,13 +319,7 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
     public List<Result> Query(Query query)
     {
         bool zh = IsZh;
-        string subtitle;
-        lock (_gate)
-        {
-            subtitle = _workbench is null || _workbench.HasExited
-                ? I18n.T(zh, "工作台尚未启动，回车打开", "Workbench is not running yet, press Enter to open")
-                : I18n.T(zh, $"{DescribeHotkey()} · 回车打开", $"{DescribeHotkey()} · Press Enter to open");
-        }
+        string subtitle = I18n.T(zh, $"{DescribeHotkey()} · 回车打开", $"{DescribeHotkey()} · Press Enter to open");
 
         return new List<Result>
         {
@@ -347,12 +340,23 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
         SendWindowCommand("toggle");
     }
 
+    private void ResetWorkbenchProcess()
+    {
+        var previous = _workbench;
+        _workbench = null;
+        if (previous is not null)
+            ProcessJob.Shutdown(previous);
+    }
+
     private bool SendWindowCommand(string command)
     {
         lock (_gate)
         {
-            if (TryStart() && _workbench is { } process)
+            for (int attempt = 0; attempt < 2; attempt++)
             {
+                bool reused = _workbench is { HasExited: false };
+                if (!TryStart() || _workbench is not { } process)
+                    break;
                 try
                 {
                     AllowSetForegroundWindow(process.Id);
@@ -362,7 +366,11 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
                 }
                 catch (Exception error) when (error is IOException or InvalidOperationException)
                 {
+                    ResetWorkbenchProcess();
+                    if (reused && attempt == 0)
+                        continue;
                     _context?.API.LogException(nameof(WorkbenchPlugin), "发送打开工作台指令失败", error);
+                    break;
                 }
             }
         }
@@ -381,10 +389,7 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
         if (_workbench is { HasExited: false })
             return true;
 
-        _workbench?.Dispose();
-        _workbench = null;
-        _workbenchJob?.Dispose();
-        _workbenchJob = null;
+        ResetWorkbenchProcess();
         string directory = _context.CurrentPluginMetadata.PluginDirectory;
         try
         {
@@ -412,12 +417,6 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
             _workbench = Process.Start(start);
             if (_workbench is null)
                 return false;
-
-            var job = ProcessJob.TryCreate();
-            if (job is not null && job.TryAssign(_workbench))
-                _workbenchJob = job;
-            else
-                job?.Dispose();
 
             _ = ReadWorkbenchMessages(_workbench);
             return true;
@@ -459,6 +458,10 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
                         SyncHotkey();
                     });
                 }
+                else if (message.StartsWith("perf:", StringComparison.Ordinal))
+                {
+                    _context?.API.LogInfo(nameof(WorkbenchPlugin), message);
+                }
                 else if (message.StartsWith("error:", StringComparison.Ordinal))
                 {
                     _context?.API.LogError(nameof(WorkbenchPlugin), message);
@@ -474,57 +477,16 @@ public sealed class WorkbenchPlugin : IPlugin, IPluginI18n, ISettingProvider, ID
     public void Dispose()
     {
         Process? process;
-        ProcessJob? job;
         lock (_gate)
         {
             _disposed = true;
             process = _workbench;
             _workbench = null;
-            job = _workbenchJob;
-            _workbenchJob = null;
         }
-        ShutdownWorkbench(process, job);
+        if (process is not null) ProcessJob.Shutdown(process);
         if (_dispatcher is not { HasShutdownStarted: false } dispatcher) return;
         if (dispatcher.CheckAccess()) StopHotkeys();
         else _ = dispatcher.InvokeAsync(StopHotkeys);
-    }
-
-    private static void ShutdownWorkbench(Process? process, ProcessJob? job)
-    {
-        if (process is not null)
-        {
-            try
-            {
-                process.StandardInput.Close();
-            }
-            catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException)
-            {
-                // The workbench already closed its pipe.
-            }
-
-            try
-            {
-                if (!process.WaitForExit(1200) && !process.HasExited)
-                {
-                    process.Kill(entireProcessTree: true);
-                    _ = process.WaitForExit(1000);
-                }
-            }
-            catch (Exception error) when (error is InvalidOperationException or Win32Exception or NotSupportedException)
-            {
-                // The process has already exited.
-            }
-            finally
-            {
-                process.Dispose();
-            }
-        }
-
-        if (job is not null)
-        {
-            job.WaitForEmptyOrTerminate(gracefulTimeoutMs: 300, terminateTimeoutMs: 1500);
-            job.Dispose();
-        }
     }
 
     private void StopHotkeys()

@@ -24,11 +24,10 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    BHID_SFUIObject, FOLDERID_AppsFolder, FOLDERID_Desktop, FOLDERID_PublicDesktop, IContextMenu,
-    ILCombine, IShellFolder, IShellItem, IShellItem2, SHCreateItemFromIDList,
-    SHCreateItemFromParsingName, SHGetDesktopFolder, SHGetIDListFromObject,
-    SHGetKnownFolderIDList, SHGetKnownFolderPath, ShellExecuteExW, CMF_NORMAL,
-    CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, KNOWN_FOLDER_FLAG,
+    BHID_SFUIObject, FOLDERID_AppsFolder, IContextMenu, ILCombine, IShellFolder, IShellItem,
+    IShellItem2, SHCreateItemFromIDList, SHCreateItemFromParsingName, SHGetDesktopFolder,
+    SHGetIDListFromObject, SHGetKnownFolderIDList, SHGetKnownFolderPath, ShellExecuteExW,
+    CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, KNOWN_FOLDER_FLAG,
     SEE_MASK_FLAG_NO_UI, SEE_MASK_IDLIST, SEE_MASK_UNICODE, SHCONTF_FOLDERS, SHCONTF_NONFOLDERS,
     SHELLEXECUTEINFOW, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
 };
@@ -47,7 +46,8 @@ use crate::search::SearchIndex;
 
 pub struct App {
     pub name: String,
-    pub search: SearchIndex,
+    pub search: std::sync::Arc<SearchIndex>,
+    pub app_id: Option<String>,
     pub id: String,
     pub location: String,
     pub icon: Option<String>,
@@ -103,7 +103,12 @@ impl App {
         unsafe { ShellExecuteExW(&mut info) }
     }
 
-    pub fn show_native_context_menu(&self, owner: HWND, screen_x: i32, screen_y: i32) -> Result<()> {
+    pub fn show_native_context_menu(
+        &self,
+        owner: HWND,
+        screen_x: i32,
+        screen_y: i32,
+    ) -> Result<()> {
         struct MenuGuard(HMENU);
         impl Drop for MenuGuard {
             fn drop(&mut self) {
@@ -142,7 +147,9 @@ impl App {
                     },
                     ..Default::default()
                 };
-                context_menu.InvokeCommand((&info as *const CMINVOKECOMMANDINFOEX).cast::<CMINVOKECOMMANDINFO>())?;
+                context_menu.InvokeCommand(
+                    (&info as *const CMINVOKECOMMANDINFOEX).cast::<CMINVOKECOMMANDINFO>(),
+                )?;
             }
             Ok(())
         }
@@ -217,14 +224,18 @@ impl Drop for ItemIdList {
 
 struct ScannedEntry {
     app: App,
-    item: IShellItem,
     target_key: Option<String>,
     target_path: Option<String>,
     args: String,
     subsystem: Option<Subsystem>,
 }
 
-pub fn read_apps(rules: &CompiledRules) -> Result<Vec<(App, IShellItem)>> {
+pub fn read_apps(
+    rules: &CompiledRules,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    directories: &mut crate::watch::Inventory,
+    reuse: &BTreeMap<String, CachedApp>,
+) -> Result<Vec<App>> {
     unsafe {
         let mut windows = [0u16; 32768];
         let length = GetWindowsDirectoryW(Some(&mut windows)) as usize;
@@ -233,11 +244,18 @@ pub fn read_apps(rules: &CompiledRules) -> Result<Vec<(App, IShellItem)>> {
             .map(String::from_utf16_lossy)
             .unwrap_or_default();
         let packages = if rules.sources.uwp {
-            PackageInventory::scan()
+            PackageInventory::scan(cancelled)
         } else {
             PackageInventory::default()
         };
-        let inbox = InboxCatalog::discover(&windows_dir, &rules.origin, &packages);
+        if cancelled() {
+            return Ok(Vec::new());
+        }
+        let inbox = InboxCatalog::discover(&windows_dir, &rules.origin, &packages, cancelled);
+        if cancelled() {
+            return Ok(Vec::new());
+        }
+        let mut remaining = crate::runtime::OPTIONS.scan_limit;
         let mut scanned = Vec::new();
         let mut seen_ids = BTreeSet::new();
         let mut seen_targets = BTreeSet::new();
@@ -272,13 +290,18 @@ pub fn read_apps(rules: &CompiledRules) -> Result<Vec<(App, IShellItem)>> {
                 .ok()?;
 
             if let Some(entries) = entries {
-                loop {
+                while !cancelled() {
                     let mut child = [std::ptr::null_mut()];
                     entries.Next(&mut child, None).ok()?;
                     if child[0].is_null() {
                         break;
                     }
                     let child = ItemIdList(child[0]);
+                    if remaining == 0 {
+                        directories.truncated = true;
+                        break;
+                    }
+                    remaining -= 1;
                     let path = ILCombine(Some(folder_path.0), Some(child.0));
                     if path.is_null() {
                         continue;
@@ -290,48 +313,72 @@ pub fn read_apps(rules: &CompiledRules) -> Result<Vec<(App, IShellItem)>> {
             }
         }
 
-        if rules.sources.registry {
-            for candidate in read_registry_app_paths() {
-                if let Ok(entry) = read_file_entry(&candidate, &inbox, &packages, rules) {
-                    push_entry(entry);
-                }
+        if cancelled() {
+            return Ok(Vec::new());
+        }
+        let registry = if rules.sources.registry {
+            read_registry_app_paths(cancelled)
+        } else {
+            Vec::new()
+        };
+        for candidate in &registry {
+            if cancelled() {
+                return Ok(Vec::new());
+            }
+            if remaining == 0 {
+                directories.truncated = true;
+                break;
+            }
+            remaining -= 1;
+            if let Ok(entry) = read_file_entry(candidate, &inbox, &packages, rules) {
+                push_entry(entry);
             }
         }
-
-        if rules.sources.desktop {
-            for folder in [known_folder_path(&FOLDERID_Desktop), known_folder_path(&FOLDERID_PublicDesktop)]
-                .into_iter()
-                .flatten()
-            {
-                for candidate in
-                    collect_directory_entries(&folder, 0, 500, &rules.sources.excluded_directories)
-                {
-                    if let Ok(entry) = read_file_entry(&candidate, &inbox, &packages, rules) {
-                        push_entry(entry);
+        let files = directories.collect(rules, &packages, &registry, remaining, cancelled);
+        let start = std::time::Instant::now();
+        let workers = crate::runtime::OPTIONS
+            .metadata_workers
+            .min(files.len().max(1));
+        // Each apartment returns only owned data. Merge in source order before dedupe.
+        let entries = std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            let inbox = &inbox;
+            let packages = &packages;
+            let cached = reuse;
+            for chunk in files.chunks(files.len().div_ceil(workers).max(1)) {
+                jobs.push(scope.spawn(move || -> Result<Vec<_>> {
+                    let _sta = crate::scan::Apartment::new()?;
+                    let mut batch = Vec::new();
+                    for file in chunk {
+                        if cancelled() {
+                            break;
+                        }
+                        let entry = cached
+                            .get(file.to_string_lossy().as_ref())
+                            .and_then(|a| a.restore_executable(rules))
+                            .or_else(|| {
+                                read_file_entry(file, inbox, packages, rules).ok().flatten()
+                            });
+                        if let Some(entry) = entry {
+                            batch.push(entry);
+                        }
                     }
-                }
+                    Ok(batch)
+                }));
             }
+            let mut entries = Vec::new();
+            for job in jobs {
+                entries.extend(job.join().expect("metadata worker panicked")?);
+            }
+            Ok::<_, windows::core::Error>(entries)
+        })?;
+        crate::runtime::timing("scan.metadata", start, entries.len());
+        for entry in entries {
+            push_entry(Some(entry));
         }
-
-        for dir in &rules.sources.custom_directories {
-            let root = Path::new(dir);
-            if !root.is_dir()
-                || is_excluded_path(
-                    &root.to_string_lossy(),
-                    &rules.sources.excluded_directories,
-                )
-            {
-                continue;
-            }
-            for candidate in
-                collect_directory_entries(root, 1, 500, &rules.sources.excluded_directories)
-            {
-                if let Ok(entry) = read_file_entry(&candidate, &inbox, &packages, rules) {
-                    push_entry(entry);
-                }
-            }
+        if cancelled() {
+            return Ok(Vec::new());
         }
-
         let metas: Vec<(String, Option<String>)> = scanned
             .iter()
             .map(|entry| {
@@ -348,6 +395,9 @@ pub fn read_apps(rules: &CompiledRules) -> Result<Vec<(App, IShellItem)>> {
                 (stem, dir_key)
             })
             .collect();
+        if cancelled() {
+            return Ok(Vec::new());
+        }
         let keep = keep_after_dedupe(
             &scanned.iter().enumerate().collect::<Vec<_>>(),
             &rules.filter,
@@ -366,12 +416,15 @@ pub fn read_apps(rules: &CompiledRules) -> Result<Vec<(App, IShellItem)>> {
                 }
             },
         );
+        if cancelled() {
+            return Ok(Vec::new());
+        }
         let mut apps: Vec<_> = scanned
             .into_iter()
             .zip(keep)
-            .filter_map(|(entry, keep)| keep.then_some((entry.app, entry.item)))
+            .filter_map(|(entry, keep)| keep.then_some(entry.app))
             .collect();
-        apps.sort_by(|(left, _), (right, _)| {
+        apps.sort_by(|left, right| {
             left.search
                 .name
                 .cmp(&right.search.name)
@@ -400,6 +453,30 @@ unsafe fn read_file_entry(
     let wide = HSTRING::from(file_path.as_os_str());
     let item: IShellItem = SHCreateItemFromParsingName(&wide, None)?;
     let path = ItemIdList(SHGetIDListFromObject(&item)?);
+    let plain = crate::runtime::OPTIONS.fast_exe
+        && file_path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+    if plain {
+        // Executables have no shortcut arguments or target. Keep Shell's canonical ID and PIDL.
+        let id = shell_name(&item, SIGDN_DESKTOPABSOLUTEPARSING)?;
+        let name = shell_name(&item, SIGDN_NORMALDISPLAY)?;
+        return build_entry(
+            ResolvedItem {
+                name,
+                location: id.clone(),
+                id,
+                path,
+                app_id: String::new(),
+                target: String::new(),
+                args: String::new(),
+            },
+            inbox,
+            packages,
+            rules,
+            false,
+        );
+    }
     build_app_from_item(item, path, inbox, packages, rules, false)
 }
 
@@ -411,13 +488,56 @@ unsafe fn build_app_from_item(
     rules: &CompiledRules,
     filter_by_apps_folder_source: bool,
 ) -> Result<Option<ScannedEntry>> {
-    let mut name = shell_name(&item, SIGDN_NORMALDISPLAY)?;
+    let name = shell_name(&item, SIGDN_NORMALDISPLAY)?;
     let id = shell_name(&item, SIGDN_DESKTOPABSOLUTEPARSING)?;
     let location = shell_name(&item, SIGDN_FILESYSPATH).unwrap_or_else(|_| id.clone());
     let properties = item.cast::<IShellItem2>().ok();
     let app_id = shell_property(properties.as_ref(), &PKEY_AppUserModel_ID);
     let target = shell_property(properties.as_ref(), &PKEY_Link_TargetParsingPath);
     let args = shell_property(properties.as_ref(), &PKEY_Link_Arguments);
+    build_entry(
+        ResolvedItem {
+            name,
+            location,
+            id,
+            path,
+            app_id,
+            target,
+            args,
+        },
+        inbox,
+        packages,
+        rules,
+        filter_by_apps_folder_source,
+    )
+}
+
+struct ResolvedItem {
+    name: String,
+    location: String,
+    id: String,
+    path: ItemIdList,
+    app_id: String,
+    target: String,
+    args: String,
+}
+
+fn build_entry(
+    item: ResolvedItem,
+    inbox: &InboxCatalog,
+    packages: &PackageInventory,
+    rules: &CompiledRules,
+    filter_by_apps_folder_source: bool,
+) -> Result<Option<ScannedEntry>> {
+    let ResolvedItem {
+        mut name,
+        location,
+        id,
+        path,
+        app_id,
+        target,
+        args,
+    } = item;
     let resolved_target = if target.is_empty() {
         location.as_str()
     } else {
@@ -460,7 +580,13 @@ unsafe fn build_app_from_item(
         location
     };
     let target_path = if Path::new(&location).is_absolute() {
-        Some(location.trim().trim_matches('"').replace('/', "\\").to_ascii_lowercase())
+        Some(
+            location
+                .trim()
+                .trim_matches('"')
+                .replace('/', "\\")
+                .to_ascii_lowercase(),
+        )
     } else {
         None
     };
@@ -477,7 +603,8 @@ unsafe fn build_app_from_item(
     let suggested_category = crate::category::suggest(rules, &name, &app_id, &location, is_inbox);
     Ok(Some(ScannedEntry {
         app: App {
-            search: SearchIndex::new(&name),
+            search: SearchIndex::new(&name).into(),
+            app_id: Some(app_id),
             name,
             id,
             location,
@@ -487,7 +614,6 @@ unsafe fn build_app_from_item(
             suggested_category,
             path,
         },
-        item,
         target_key,
         target_path,
         args,
@@ -499,7 +625,9 @@ fn strip_app_extension(name: &str) -> String {
     let trimmed = name.trim();
     for suffix in [".exe", ".lnk"] {
         if trimmed.len() > suffix.len()
-            && trimmed[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+            && trimmed
+                .get(trimmed.len() - suffix.len()..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
         {
             return trimmed[..trimmed.len() - suffix.len()].to_string();
         }
@@ -524,120 +652,68 @@ fn target_dedupe_key(target: &str, location: &str, args: &str) -> Option<String>
     Some(cleaned.replace('/', "\\").to_ascii_lowercase())
 }
 
-unsafe fn known_folder_path(folder_id: &windows::core::GUID) -> Option<PathBuf> {
+pub(crate) unsafe fn known_folder_path(folder_id: &windows::core::GUID) -> Option<PathBuf> {
     let raw = SHGetKnownFolderPath(folder_id, KNOWN_FOLDER_FLAG(0), None).ok()?;
     let text = raw.to_string().ok();
     CoTaskMemFree(Some(raw.0.cast()));
     text.filter(|s| !s.is_empty()).map(PathBuf::from)
 }
 
-fn is_excluded_path(path: &str, excluded_dirs: &[String]) -> bool {
+pub(crate) fn is_excluded_path(path: &str, excluded_dirs: &[String]) -> bool {
     !path.trim().is_empty()
         && excluded_dirs
             .iter()
             .any(|dir| path_is_within_dir(path, dir))
 }
 
-fn collect_directory_entries(
-    dir: &Path,
-    max_depth: usize,
-    limit: usize,
-    excluded_dirs: &[String],
-) -> Vec<PathBuf> {
-    let mut lnk_files = Vec::new();
-    let mut exe_files = Vec::new();
-    collect_dir_recursive(
-        dir,
-        0,
-        max_depth,
-        limit,
-        excluded_dirs,
-        &mut lnk_files,
-        &mut exe_files,
-    );
-    lnk_files.extend(exe_files);
-    lnk_files.truncate(limit);
-    lnk_files
-}
+impl CachedApp {
+    // Only direct, unchanged executables can skip Shell metadata. Shortcuts must resolve
+    // their current target and arguments, including targets outside watched directories.
+    fn restore_executable(&self, rules: &CompiledRules) -> Option<ScannedEntry> {
+        if self.location != self.id || !self.id.to_ascii_lowercase().ends_with(".exe") {
+            return None;
+        }
+        let target_key = target_dedupe_key("", &self.location, "");
+        let subsystem = if !self.is_inbox
+            && (rules.filter.dedupe_same_executable || rules.filter.collapse_same_directory)
+        {
+            pe_subsystem(Path::new(&self.location))
+        } else {
+            None
+        };
+        Some(ScannedEntry {
+            app: self.restore(None)?,
+            target_path: target_key.clone(),
+            target_key,
+            args: String::new(),
+            subsystem,
+        })
+    }
 
-fn collect_dir_recursive(
-    dir: &Path,
-    depth: usize,
-    max_depth: usize,
-    limit: usize,
-    excluded_dirs: &[String],
-    lnk_files: &mut Vec<PathBuf>,
-    exe_files: &mut Vec<PathBuf>,
-) {
-    if lnk_files.len() + exe_files.len() >= limit
-        || is_excluded_path(&dir.to_string_lossy(), excluded_dirs)
-    {
-        return;
+    fn restore(&self, icon: Option<String>) -> Option<App> {
+        let pidl = ItemIdList::from_bytes(&STANDARD.decode(&self.pidl).ok()?)?;
+        Some(App {
+            search: SearchIndex::new(&self.name).into(),
+            app_id: None,
+            name: self.name.clone(),
+            id: self.id.clone(),
+            location: self.location.clone(),
+            icon,
+            directory: self.directory.clone(),
+            is_inbox: self.is_inbox,
+            suggested_category: self.suggested_category.clone(),
+            path: pidl,
+        })
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut subdirs = Vec::new();
-    for entry in entries.flatten() {
-        if lnk_files.len() + exe_files.len() >= limit {
-            break;
-        }
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if kind.is_dir() {
-            if depth < max_depth {
-                let folder_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if !matches!(
-                    folder_name.as_str(),
-                    "locales"
-                        | "resources"
-                        | "cache"
-                        | "logs"
-                        | "temp"
-                        | "tmp"
-                        | "node_modules"
-                        | ".git"
-                        | "crashpad"
-                        | "swiftshader"
-                        | "plugins"
-                        | "extensions"
-                        | "drivers"
-                        | "redist"
-                        | "vcredist"
-                ) {
-                    subdirs.push(path);
-                }
-            }
-            continue;
-        }
-        if !kind.is_file() {
-            continue;
-        }
-        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if ext.eq_ignore_ascii_case("lnk") {
-            lnk_files.push(path);
-        } else if ext.eq_ignore_ascii_case("exe") {
-            exe_files.push(path);
-        }
-    }
-    for subdir in subdirs {
-        collect_dir_recursive(
-            &subdir,
-            depth + 1,
-            max_depth,
-            limit,
-            excluded_dirs,
-            lnk_files,
-            exe_files,
-        );
+
+    pub fn extract_icon(&self) -> Option<Vec<u8>> {
+        let pidl = ItemIdList::from_bytes(&STANDARD.decode(&self.pidl).ok()?)?;
+        let item: IShellItem = unsafe { SHCreateItemFromIDList(pidl.0).ok()? };
+        crate::icons::shell_icon(&item)
     }
 }
 
-fn read_registry_app_paths() -> Vec<PathBuf> {
+pub(crate) fn read_registry_app_paths(cancelled: &dyn Fn() -> bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let subkey = w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths");
     for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
@@ -648,7 +724,7 @@ fn read_registry_app_paths() -> Vec<PathBuf> {
             }
             let mut name_buf = [0u16; 260];
             let mut index = 0u32;
-            loop {
+            while !cancelled() {
                 let mut len = name_buf.len() as u32;
                 let status = RegEnumKeyExW(
                     parent,
@@ -792,37 +868,51 @@ pub fn load_preferences(path: &Path) -> io::Result<(Preferences, Option<PathBuf>
     Err(io::Error::other("配置备份文件过多"))
 }
 
-pub fn save_preferences(path: &Path, preferences: &Preferences) -> io::Result<()> {
+pub fn save_preferences(path: &Path, preferences: &Preferences) -> io::Result<String> {
     let parent = path.parent().expect("preferences file has a parent folder");
     fs::create_dir_all(parent)?;
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, serde_json::to_vec(preferences)?)?;
-    fs::rename(temporary, path)
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    let payload = serde_json::to_string(preferences)?;
+    let result =
+        fs::write(&temporary, payload.as_bytes()).and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result.map(|()| payload)
 }
 
-const CATALOG_CACHE_VERSION: u32 = 1;
+const CATALOG_CACHE_VERSION: u32 = 2;
 static CACHE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct CatalogCache {
     pub version: u32,
     pub rules_signature: String,
     pub apps: Vec<CachedApp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory: Option<crate::watch::Inventory>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct CachedApp {
     pub id: String,
     pub name: String,
     pub location: String,
-    pub icon: Option<String>,
+    #[serde(default)]
+    pub has_icon: bool,
+    #[serde(default, rename = "icon", skip_serializing)]
+    legacy_icon: Option<String>,
     pub directory: Option<PathBuf>,
     pub is_inbox: bool,
     pub suggested_category: String,
     pub pidl: String,
 }
 
-pub fn rules_signature(rules_path: &Path) -> String {
+pub fn rules_signature(contents: Option<&str>) -> String {
+    signature_for_version(contents, env!("CARGO_PKG_VERSION"))
+}
+
+pub fn signature_for_version(contents: Option<&str>, version: &str) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     let mix = |hash: &mut u64, bytes: &[u8]| {
         for &byte in bytes {
@@ -830,15 +920,12 @@ pub fn rules_signature(rules_path: &Path) -> String {
             *hash = hash.wrapping_mul(0x100000001b3);
         }
     };
-    mix(&mut hash, env!("CARGO_PKG_VERSION").as_bytes());
-    match fs::read(rules_path) {
-        Ok(bytes) => {
-            mix(&mut hash, b"file:");
-            mix(&mut hash, &bytes);
-        }
-        Err(_) => {
-            mix(&mut hash, b"builtin");
-        }
+    mix(&mut hash, version.as_bytes());
+    if let Some(text) = contents {
+        mix(&mut hash, b"file:");
+        mix(&mut hash, text.as_bytes());
+    } else {
+        mix(&mut hash, b"builtin");
     }
     format!("{hash:016x}")
 }
@@ -852,7 +939,8 @@ pub fn build_catalog_cache(rules_signature: String, apps: &[App]) -> CatalogCach
                 id: app.id.clone(),
                 name: app.name.clone(),
                 location: app.location.clone(),
-                icon: app.icon.clone(),
+                has_icon: app.icon.is_some(),
+                legacy_icon: None,
                 directory: app.directory.clone(),
                 is_inbox: app.is_inbox,
                 suggested_category: app.suggested_category.clone(),
@@ -864,49 +952,80 @@ pub fn build_catalog_cache(rules_signature: String, apps: &[App]) -> CatalogCach
         version: CATALOG_CACHE_VERSION,
         rules_signature,
         apps: cached,
+        inventory: None,
     }
 }
 
-pub fn load_catalog_cache(path: &Path, expected_rules_signature: &str) -> Option<Vec<App>> {
-    let contents = fs::read(path).ok()?;
-    let cache: CatalogCache = serde_json::from_slice(&contents).ok()?;
-    if cache.version != CATALOG_CACHE_VERSION || cache.rules_signature != expected_rules_signature {
-        return None;
-    }
+pub fn read_cache(path: &Path, signatures: &[&str]) -> Option<CatalogCache> {
+    let cache: CatalogCache = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    (matches!(cache.version, 1 | CATALOG_CACHE_VERSION)
+        && signatures.contains(&cache.rules_signature.as_str()))
+    .then_some(cache)
+}
+
+#[cfg(test)]
+fn load_catalog_cache(path: &Path, signatures: &[&str], icons_dir: &Path) -> Option<Vec<App>> {
+    restore_catalog(&read_cache(path, signatures)?, icons_dir)
+}
+
+pub fn restore_catalog(cache: &CatalogCache, icons_dir: &Path) -> Option<Vec<App>> {
+    let versions = crate::icons::available_keys(icons_dir);
     let mut apps = Vec::with_capacity(cache.apps.len());
-    for entry in cache.apps {
-        let pidl_bytes = STANDARD.decode(entry.pidl.as_bytes()).ok()?;
-        let pidl = ItemIdList::from_bytes(&pidl_bytes)?;
-        apps.push(App {
-            search: SearchIndex::new(&entry.name),
-            name: entry.name,
-            id: entry.id,
-            location: entry.location,
-            icon: entry.icon,
-            directory: entry.directory,
-            is_inbox: entry.is_inbox,
-            suggested_category: entry.suggested_category,
-            path: pidl,
-        });
+    for entry in &cache.apps {
+        let icon = if cache.version == 1 {
+            entry
+                .legacy_icon
+                .clone()
+                .filter(|url| url.starts_with("data:image/png;base64,"))
+        } else if entry.has_icon {
+            let key = crate::icons::icon_key(&entry.id);
+            versions
+                .get(&key)
+                .map(|&version| crate::icons::icon_url(&key, version))
+        } else {
+            None
+        };
+        apps.push(entry.restore(icon)?);
     }
     (!apps.is_empty()).then_some(apps)
 }
 
-pub fn save_catalog_cache(path: &Path, cache: &CatalogCache) -> io::Result<()> {
+pub fn save_catalog_cache(
+    path: &Path,
+    cache: &CatalogCache,
+    current: &dyn Fn() -> bool,
+) -> io::Result<()> {
     let _guard = CACHE_WRITE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let parent = path.parent().expect("catalog cache file has a parent folder");
+    let parent = path
+        .parent()
+        .expect("catalog cache file has a parent folder");
     fs::create_dir_all(parent)?;
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, serde_json::to_vec(cache)?)?;
-    fs::rename(temporary, path)
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    let result = fs::write(&temporary, serde_json::to_vec(cache)?).and_then(|()| {
+        if !current() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        fs::rename(&temporary, path)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn strips_extensions_only_at_utf8_boundaries() {
+        assert_eq!(strip_app_extension("微信"), "微信");
+        assert_eq!(strip_app_extension("微信.EXE"), "微信");
+        assert_eq!(strip_app_extension("工具.lnk"), "工具");
+    }
 
     #[test]
     fn recovers_invalid_settings_without_overwriting_older_backups() -> io::Result<()> {
@@ -951,27 +1070,45 @@ mod tests {
             target_dedupe_key("", r"D:/Apps/Sub/tool.exe", ""),
             Some(r"d:\apps\sub\tool.exe".to_string())
         );
-        assert_eq!(target_dedupe_key(r"C:\Windows\System32\cmd.exe", "", "/k dev.bat"), None);
-        assert_eq!(target_dedupe_key("", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", ""), None);
+        assert_eq!(
+            target_dedupe_key(r"C:\Windows\System32\cmd.exe", "", "/k dev.bat"),
+            None
+        );
+        assert_eq!(
+            target_dedupe_key("", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", ""),
+            None
+        );
     }
 
     #[test]
     fn excludes_files_only_inside_excluded_directory_boundaries() {
         let excluded = vec![r"D:\Program Files\Noise".to_string()];
-        assert!(is_excluded_path(r"D:\Program Files\Noise\sub\tool.exe", &excluded));
+        assert!(is_excluded_path(
+            r"D:\Program Files\Noise\sub\tool.exe",
+            &excluded
+        ));
         assert!(is_excluded_path(r"d:/program files/noise/", &excluded));
-        assert!(!is_excluded_path(r"D:\Program Files\NoiseTools\app.exe", &excluded));
+        assert!(!is_excluded_path(
+            r"D:\Program Files\NoiseTools\app.exe",
+            &excluded
+        ));
     }
 
     #[test]
     fn validates_and_round_trips_pidl_bytes() {
         let valid_single = [4u8, 0, 0xaa, 0xbb, 0, 0];
         let pidl = ItemIdList::from_bytes(&valid_single).expect("valid single-segment PIDL");
-        assert_eq!(unsafe { pidl.to_bytes() }.as_deref(), Some(&valid_single[..]));
+        assert_eq!(
+            unsafe { pidl.to_bytes() }.as_deref(),
+            Some(&valid_single[..])
+        );
 
         let valid_multi = [4u8, 0, 0x11, 0x22, 6, 0, 0x33, 0x44, 0x55, 0x66, 0, 0];
         let multi = ItemIdList::from_bytes(&valid_multi).expect("valid multi-segment PIDL");
-        assert_eq!(unsafe { multi.to_bytes() }.as_deref(), Some(&valid_multi[..]));
+        assert_eq!(
+            unsafe { multi.to_bytes() }.as_deref(),
+            Some(&valid_multi[..])
+        );
 
         assert!(ItemIdList::from_bytes(&[]).is_none());
         assert!(ItemIdList::from_bytes(&[1, 0, 0, 0]).is_none());
@@ -992,38 +1129,64 @@ mod tests {
         ));
         fs::create_dir(&dir)?;
         let cache_path = dir.join("catalog-cache.json");
+        let icons_dir = dir.join("icons");
+        let icon_key = crate::icons::icon_key("vscode-id");
+        crate::icons::write_icon(&icons_dir, &icon_key, b"fake-png", 1)?;
 
         let pidl = ItemIdList::from_bytes(&[4, 0, 0x12, 0x34, 0, 0]).unwrap();
         let app = App {
             name: "Visual Studio Code".into(),
-            search: SearchIndex::new("Visual Studio Code"),
+            search: SearchIndex::new("Visual Studio Code").into(),
+            app_id: None,
             id: "vscode-id".into(),
             location: r"C:\Apps\Code.exe".into(),
-            icon: Some("data:image/png;base64,AAAA".into()),
+            icon: Some(crate::icons::icon_url(&icon_key, 1)),
             directory: Some(PathBuf::from(r"C:\Apps")),
             is_inbox: false,
             suggested_category: "开发".into(),
             path: pidl,
         };
         let snapshot = build_catalog_cache("sig-1".into(), &[app]);
-        save_catalog_cache(&cache_path, &snapshot)?;
+        save_catalog_cache(&cache_path, &snapshot, &|| true)?;
 
-        let loaded = load_catalog_cache(&cache_path, "sig-1").expect("cache should load");
+        let mut legacy = serde_json::to_value(&snapshot).unwrap();
+        legacy["version"] = 1.into();
+        legacy["apps"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("has_icon");
+        legacy["apps"][0]["icon"] = "data:image/png;base64,YQ==".into();
+        fs::write(&cache_path, serde_json::to_vec(&legacy)?)?;
+        let old = load_catalog_cache(&cache_path, &["sig-1"], &icons_dir).unwrap();
+        assert_eq!(old[0].icon.as_deref(), Some("data:image/png;base64,YQ=="));
+        save_catalog_cache(&cache_path, &snapshot, &|| true)?;
+        assert!(save_catalog_cache(&cache_path, &snapshot, &|| false).is_err());
+        let loaded =
+            load_catalog_cache(&cache_path, &["sig-1"], &icons_dir).expect("cache should load");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, "vscode-id");
         assert_eq!(loaded[0].name, "Visual Studio Code");
         assert_eq!(loaded[0].location, r"C:\Apps\Code.exe");
-        assert_eq!(loaded[0].icon.as_deref(), Some("data:image/png;base64,AAAA"));
+        assert!(loaded[0]
+            .icon
+            .as_ref()
+            .unwrap()
+            .starts_with(&format!("/icon/{icon_key}")));
         assert_eq!(loaded[0].directory.as_deref(), Some(Path::new(r"C:\Apps")));
         assert!(!loaded[0].is_inbox);
         assert_eq!(loaded[0].suggested_category, "开发");
         assert_eq!(loaded[0].search.name, "visual studio code");
 
-        assert!(load_catalog_cache(&cache_path, "sig-2").is_none());
+        fs::remove_file(crate::icons::icon_file_path(&icons_dir, &icon_key))?;
+        let missing_icon = load_catalog_cache(&cache_path, &["sig-1"], &icons_dir).unwrap();
+        assert!(missing_icon[0].icon.is_none());
+
+        assert!(load_catalog_cache(&cache_path, &["sig-2"], &icons_dir).is_none());
 
         fs::write(&cache_path, b"{corrupt")?;
-        assert!(load_catalog_cache(&cache_path, "sig-1").is_none());
+        assert!(load_catalog_cache(&cache_path, &["sig-1"], &icons_dir).is_none());
 
+        fs::remove_dir(icons_dir)?;
         fs::remove_file(cache_path)?;
         fs::remove_dir(dir)
     }

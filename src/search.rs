@@ -74,6 +74,7 @@ pub struct SearchQuery {
     text: String,
     compact: String,
     terms: Vec<String>,
+    highlight_terms: Vec<String>,
 }
 
 impl SearchQuery {
@@ -82,6 +83,11 @@ impl SearchQuery {
         let terms = text.split_whitespace().map(str::to_string).collect();
         Self {
             compact: compact(&text),
+            highlight_terms: text
+                .split_whitespace()
+                .map(compact)
+                .filter(|term| !term.is_empty())
+                .collect(),
             text,
             terms,
         }
@@ -166,7 +172,8 @@ struct HighlightTrack {
 impl HighlightTrack {
     fn push(&mut self, segment: &str, char_index: usize) {
         self.text.push_str(segment);
-        self.map.extend(std::iter::repeat_n(char_index, segment.len()));
+        self.map
+            .extend(std::iter::repeat_n(char_index, segment.len()));
     }
 
     fn hits_for_bytes(&self, start: usize, end: usize) -> Vec<usize> {
@@ -198,10 +205,34 @@ fn subsequence_hits(query: &str, track: &HighlightTrack) -> Option<Vec<usize>> {
 }
 
 /// Map the matched spelling back to character positions in the displayed name.
-pub fn highlight(name: &str, query: &str) -> Vec<usize> {
-    let compact_query = compact(query);
+#[cfg(test)]
+fn highlight(name: &str, query: &str) -> Vec<usize> {
+    SearchQuery::new(query).highlight(name)
+}
+
+impl SearchQuery {
+    pub fn highlight(&self, name: &str) -> Vec<usize> {
+        highlight_tracks(name, &self.compact, &self.highlight_terms)
+    }
+}
+
+fn highlight_tracks(name: &str, compact_query: &str, terms: &[String]) -> Vec<usize> {
     if compact_query.is_empty() {
         return Vec::new();
+    }
+    // A literal ASCII prefix always wins on the direct track, even for mixed-script names.
+    if compact_query.is_ascii()
+        && name
+            .get(..compact_query.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(compact_query))
+    {
+        return (0..compact_query.len()).collect();
+    }
+    // For plain ASCII names a contiguous match already provides character offsets.
+    if name.as_bytes().iter().all(u8::is_ascii_alphanumeric) {
+        if let Some(offset) = name.to_ascii_lowercase().find(compact_query) {
+            return (offset..offset + compact_query.len()).collect();
+        }
     }
     let chars: Vec<_> = name.chars().collect();
     let mut direct = HighlightTrack::default();
@@ -256,20 +287,15 @@ pub fn highlight(name: &str, query: &str) -> Vec<usize> {
         &word_initials,
     ];
     for track in tracks {
-        if let Some(offset) = track.text.find(&compact_query) {
+        if let Some(offset) = track.text.find(compact_query) {
             return track.hits_for_bytes(offset, offset + compact_query.len());
         }
     }
 
-    let terms: Vec<String> = query
-        .split_whitespace()
-        .map(compact)
-        .filter(|term| !term.is_empty())
-        .collect();
     if terms.len() > 1 {
         let mut combined = Vec::new();
         let mut matched_all = true;
-        for term in &terms {
+        for term in terms {
             if let Some(mut hits) = tracks.iter().find_map(|track| {
                 track
                     .text
@@ -291,8 +317,8 @@ pub fn highlight(name: &str, query: &str) -> Vec<usize> {
 
     let length = compact_query.chars().count();
     if length >= 3 {
-        if let Some(hits) = subsequence_hits(&compact_query, &direct)
-            .or_else(|| subsequence_hits(&compact_query, &full))
+        if let Some(hits) = subsequence_hits(compact_query, &direct)
+            .or_else(|| subsequence_hits(compact_query, &full))
         {
             return hits;
         }
@@ -305,7 +331,7 @@ pub fn highlight(name: &str, query: &str) -> Vec<usize> {
     };
     let mut best: Option<(usize, Vec<usize>)> = None;
     for track in [&direct, &full].into_iter().chain(words.iter()) {
-        if let Some((distance, end)) = typo_match(&compact_query, &track.text, length, budget) {
+        if let Some((distance, end)) = typo_match(compact_query, &track.text, length, budget) {
             if best
                 .as_ref()
                 .is_none_or(|(best_distance, _)| distance < *best_distance)
@@ -333,7 +359,12 @@ fn is_subsequence(query: &str, candidate: &str) -> bool {
     query.chars().all(|ch| candidate.any(|value| value == ch))
 }
 
-fn typo_match(query: &str, candidate: &str, length: usize, budget: usize) -> Option<(usize, usize)> {
+fn typo_match(
+    query: &str,
+    candidate: &str,
+    length: usize,
+    budget: usize,
+) -> Option<(usize, usize)> {
     let count = candidate.chars().count();
     if count < length - budget {
         return None;
@@ -381,10 +412,7 @@ mod tests {
             highlight("Visual Studio Code", "visual code"),
             [0, 1, 2, 3, 4, 5, 14, 15, 16, 17]
         );
-        assert_eq!(
-            highlight("Google Chrome", "chorme"),
-            [7, 8, 9, 10, 11, 12]
-        );
+        assert_eq!(highlight("Google Chrome", "chorme"), [7, 8, 9, 10, 11, 12]);
         assert_eq!(highlight("微信", "wexin"), [0, 1]);
     }
     #[test]

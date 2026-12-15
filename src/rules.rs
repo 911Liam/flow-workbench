@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const DEFAULT_RULES_JSON: &str = include_str!("../rules.default.json");
 const FALLBACK_DEFAULT_CATEGORY: &str = "未分类";
@@ -20,7 +20,7 @@ pub enum RulesMode {
     Replace,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CategoryRule {
     pub category: String,
@@ -30,7 +30,7 @@ pub struct CategoryRule {
     pub packages: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TitlePattern {
     pub contains_any: Vec<String>,
@@ -48,7 +48,7 @@ pub struct SourceRulesPatch {
     pub excluded_directories: Option<Vec<String>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SourceRules {
     pub uwp: bool,
     pub start_menu: bool,
@@ -126,7 +126,7 @@ pub struct FilterRulesPatch {
     pub keep_all_in_directories: Option<Vec<String>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FilterRules {
     pub hide_uninstallers: bool,
     pub hidden_name_prefixes: Vec<String>,
@@ -171,7 +171,7 @@ pub struct OriginRulesPatch {
     pub exclude_inbox_families: Option<Vec<String>>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct OriginRules {
     pub system_binaries: BTreeMap<String, BTreeSet<String>>,
     pub extra_inbox_families: BTreeSet<String>,
@@ -194,7 +194,7 @@ struct RulesFile {
     origin: Option<OriginRulesPatch>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledRules {
     pub categories: Vec<String>,
     pub default_category: String,
@@ -220,31 +220,45 @@ impl CompiledRules {
         Ok(base.apply_user(user))
     }
 
-    #[cfg(test)]
-    pub fn load(path: &Path) -> (Self, Option<String>) {
-        Self::load_with_lang(path, crate::i18n::Lang::Zh)
-    }
-
-    pub fn load_with_lang(path: &Path, fallback_lang: crate::i18n::Lang) -> (Self, Option<String>) {
-        let contents = match fs::read_to_string(path) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return (Self::builtin(), None);
-            }
-            Err(error) => {
-                return (
+    // Only successfully parsed file contents authorize a destructive category migration.
+    pub fn load_with_lang(
+        path: &Path,
+        lang: crate::i18n::Lang,
+    ) -> (Self, Option<String>, Option<String>) {
+        match fs::read_to_string(path) {
+            Ok(text) => match Self::from_user_json(&text) {
+                Ok(rules) => (rules, Some(text), None),
+                Err(error) => (
                     Self::builtin(),
-                    Some(crate::i18n::rules_read_failed(fallback_lang, path, &error)),
-                );
-            }
-        };
-        match Self::from_user_json(&contents) {
-            Ok(compiled) => (compiled, None),
+                    None,
+                    Some(crate::i18n::rules_parse_failed(lang, path, &error)),
+                ),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (Self::builtin(), None, None),
             Err(error) => (
                 Self::builtin(),
-                Some(crate::i18n::rules_parse_failed(fallback_lang, path, &error)),
+                None,
+                Some(crate::i18n::rules_read_failed(lang, path, &error)),
             ),
         }
+    }
+
+    pub fn index_signature(&self) -> String {
+        // Index only fields used by enumeration, classification and filtering. Ordered maps
+        // and sets give the same signature regardless of formatting in the source file.
+        let inputs = (
+            &self.sources,
+            &self.filter,
+            &self.origin,
+            self.workbench.show_inbox_apps,
+            &self.categories,
+            &self.default_category,
+            &self.inbox_fallback_category,
+            &self.user_category_rules,
+            &self.builtin_category_rules,
+        );
+        let json = serde_json::to_string(&inputs).expect("compiled rule fields are JSON values");
+        crate::apps::rules_signature(Some(&json))
     }
 
     fn from_parsed_builtin(file: RulesFile) -> Self {
@@ -266,14 +280,8 @@ impl CompiledRules {
             .workbench
             .map(|patch| WorkbenchRules::default().apply(patch))
             .unwrap_or_default();
-        let filter = file
-            .filter
-            .map(FilterRules::from_patch)
-            .unwrap_or_default();
-        let origin = file
-            .origin
-            .map(OriginRules::from_patch)
-            .unwrap_or_default();
+        let filter = file.filter.map(FilterRules::from_patch).unwrap_or_default();
+        let origin = file.origin.map(OriginRules::from_patch).unwrap_or_default();
         Self {
             categories,
             default_category,
@@ -308,13 +316,13 @@ impl CompiledRules {
                     Some(list) if !list.is_empty() => list,
                     _ => self.categories,
                 };
-                let categories =
-                    build_categories(seed_categories, &user_rules, &default_category);
-                let inbox_fallback_category = if categories.iter().any(|c| c == &inbox_fallback_category) {
-                    inbox_fallback_category
-                } else {
-                    default_category.clone()
-                };
+                let categories = build_categories(seed_categories, &user_rules, &default_category);
+                let inbox_fallback_category =
+                    if categories.iter().any(|c| c == &inbox_fallback_category) {
+                        inbox_fallback_category
+                    } else {
+                        default_category.clone()
+                    };
                 let builtin_category_rules = self
                     .builtin_category_rules
                     .into_iter()
@@ -346,11 +354,12 @@ impl CompiledRules {
                     &user_rules,
                     &default_category,
                 );
-                let inbox_fallback_category = if categories.iter().any(|c| c == &inbox_fallback_category) {
-                    inbox_fallback_category
-                } else {
-                    default_category.clone()
-                };
+                let inbox_fallback_category =
+                    if categories.iter().any(|c| c == &inbox_fallback_category) {
+                        inbox_fallback_category
+                    } else {
+                        default_category.clone()
+                    };
                 let filter = match user.filter {
                     Some(patch) => FilterRules::from_patch(patch),
                     None => self.filter,
@@ -637,9 +646,7 @@ fn normalize_set(items: Vec<String>) -> BTreeSet<String> {
         .collect()
 }
 
-fn normalize_binaries(
-    map: BTreeMap<String, Vec<String>>,
-) -> BTreeMap<String, BTreeSet<String>> {
+fn normalize_binaries(map: BTreeMap<String, Vec<String>>) -> BTreeMap<String, BTreeSet<String>> {
     map.into_iter()
         .map(|(dir, files)| {
             let dir = dir
@@ -798,7 +805,8 @@ mod tests {
             std::process::id()
         ));
         fs::write(&path, b"{not valid json").unwrap();
-        let (rules, warning) = CompiledRules::load(&path);
+        let (rules, source, warning) = CompiledRules::load_with_lang(&path, crate::i18n::Lang::Zh);
+        assert!(source.is_none());
         fs::remove_file(&path).unwrap();
 
         assert!(warning.is_some());
@@ -855,7 +863,10 @@ mod tests {
         assert!(!compiled.filter.hide_uninstallers);
         assert!(!compiled.filter.dedupe_same_executable);
         assert!(!compiled.filter.collapse_same_directory);
-        assert!(compiled.filter.auxiliary_keywords.contains(&"helper_x".to_string()));
+        assert!(compiled
+            .filter
+            .auxiliary_keywords
+            .contains(&"helper_x".to_string()));
         assert!(compiled
             .filter
             .multi_app_directory_keywords
@@ -884,6 +895,18 @@ mod tests {
     }
 
     #[test]
+    fn display_settings_do_not_invalidate_the_catalog() {
+        let base = CompiledRules::builtin().index_signature();
+        let visual =
+            CompiledRules::from_user_json(r#"{"workbench":{"theme":"dark","gridColumns":4}}"#)
+                .unwrap();
+        assert_eq!(base, visual.index_signature());
+        let filtered =
+            CompiledRules::from_user_json(r#"{"workbench":{"showInboxApps":false}}"#).unwrap();
+        assert_ne!(base, filtered.index_signature());
+    }
+
+    #[test]
     fn normalizes_theme_setting() {
         assert_eq!(CompiledRules::builtin().workbench.theme, "auto");
         assert_eq!(normalize_theme_setting("dark"), "dark");
@@ -896,8 +919,7 @@ mod tests {
         let light = CompiledRules::from_user_json(r#"{"workbench":{"theme":"LIGHT"}}"#).unwrap();
         assert_eq!(light.workbench.theme, "light");
 
-        let fallback =
-            CompiledRules::from_user_json(r#"{"workbench":{"theme":"sepia"}}"#).unwrap();
+        let fallback = CompiledRules::from_user_json(r#"{"workbench":{"theme":"sepia"}}"#).unwrap();
         assert_eq!(fallback.workbench.theme, "auto");
     }
 }

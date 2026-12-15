@@ -194,11 +194,11 @@ pub fn toggle_game_mode_failed(lang: Lang, error: &impl std::fmt::Display) -> St
 pub fn rules_read_failed(lang: Lang, path: &Path, error: &impl std::fmt::Display) -> String {
     match lang {
         Lang::Zh => format!(
-            "自定义规则文件读取失败，已使用默认规则（{}）：{error}",
+            "自定义规则文件读取失败，已暂停分类迁移（{}）：{error}",
             path.display()
         ),
         Lang::En => format!(
-            "Failed to read custom rules, using defaults ({}): {error}",
+            "Failed to read custom rules, category migration skipped ({}): {error}",
             path.display()
         ),
     }
@@ -207,11 +207,11 @@ pub fn rules_read_failed(lang: Lang, path: &Path, error: &impl std::fmt::Display
 pub fn rules_parse_failed(lang: Lang, path: &Path, error: &impl std::fmt::Display) -> String {
     match lang {
         Lang::Zh => format!(
-            "自定义规则文件解析失败，已使用默认规则（{}）：{error}",
+            "自定义规则文件解析失败，已暂停分类迁移（{}）：{error}",
             path.display()
         ),
         Lang::En => format!(
-            "Failed to parse custom rules, using defaults ({}): {error}",
+            "Failed to parse custom rules, category migration skipped ({}): {error}",
             path.display()
         ),
     }

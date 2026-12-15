@@ -23,7 +23,7 @@ pub struct PackageInventory {
 }
 
 impl PackageInventory {
-    pub fn scan() -> Self {
+    pub fn scan(cancelled: &dyn Fn() -> bool) -> Self {
         let mut inventory = Self::default();
         let Ok(manager) = PackageManager::new() else {
             return inventory;
@@ -32,6 +32,9 @@ impl PackageInventory {
             return inventory;
         };
         for package in packages {
+            if cancelled() {
+                break;
+            }
             let Ok(family) = package.Id().and_then(|id| id.FamilyName()) else {
                 continue;
             };
@@ -45,7 +48,10 @@ impl PackageInventory {
             if let Ok(path) = package.InstalledPath() {
                 let path = path.to_string();
                 if !path.is_empty() {
-                    inventory.installed_paths.entry(family).or_insert_with(|| PathBuf::from(path));
+                    inventory
+                        .installed_paths
+                        .entry(family)
+                        .or_insert_with(|| PathBuf::from(path));
                 }
             }
         }
@@ -70,18 +76,20 @@ pub fn parse_package_family(full_or_family: &str) -> Option<String> {
     ))
 }
 
-fn discover_registry_inbox_families() -> BTreeSet<String> {
+fn discover_registry_inbox_families(cancelled: &dyn Fn() -> bool) -> BTreeSet<String> {
     let mut families = BTreeSet::new();
-    for name in enum_hklm_subkeys(w!(
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\InboxApplications"
-    )) {
+    for name in enum_hklm_subkeys(
+        w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\InboxApplications"),
+        cancelled,
+    ) {
         if let Some(family) = parse_package_family(&name) {
             families.insert(family);
         }
     }
-    for name in enum_hklm_subkeys(w!(
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications"
-    )) {
+    for name in enum_hklm_subkeys(
+        w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications"),
+        cancelled,
+    ) {
         if let Some(family) = parse_package_family(&name) {
             if MICROSOFT_INBOX_PUBLISHERS
                 .iter()
@@ -94,7 +102,7 @@ fn discover_registry_inbox_families() -> BTreeSet<String> {
     families
 }
 
-fn enum_hklm_subkeys(subkey: PCWSTR) -> Vec<String> {
+fn enum_hklm_subkeys(subkey: PCWSTR, cancelled: &dyn Fn() -> bool) -> Vec<String> {
     let mut names = Vec::new();
     unsafe {
         let mut key = HKEY::default();
@@ -103,7 +111,7 @@ fn enum_hklm_subkeys(subkey: PCWSTR) -> Vec<String> {
         }
         let mut buffer = [0u16; 512];
         let mut index = 0u32;
-        loop {
+        while !cancelled() {
             let mut len = buffer.len() as u32;
             let status = RegEnumKeyExW(
                 key,
@@ -137,7 +145,12 @@ pub struct InboxCatalog {
 }
 
 impl InboxCatalog {
-    pub fn discover(windows_dir: &str, rules: &OriginRules, packages: &PackageInventory) -> Self {
+    pub fn discover(
+        windows_dir: &str,
+        rules: &OriginRules,
+        packages: &PackageInventory,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Self {
         let mut discovered_families = BTreeSet::new();
         if !windows_dir.is_empty() {
             let system_apps = std::fs::read_dir(Path::new(windows_dir).join("SystemApps"))
@@ -149,7 +162,7 @@ impl InboxCatalog {
             discovered_families.extend(system_apps);
         }
         discovered_families.extend(packages.system_families.iter().cloned());
-        discovered_families.extend(discover_registry_inbox_families());
+        discovered_families.extend(discover_registry_inbox_families(cancelled));
         Self::from_parts(windows_dir, discovered_families, rules.clone())
     }
 
@@ -290,7 +303,9 @@ mod tests {
     #[test]
     fn parses_package_family_from_full_package_names() {
         assert_eq!(
-            parse_package_family("Microsoft.WindowsCalculator_2021.2607.0.0_neutral_~_8wekyb3d8bbwe"),
+            parse_package_family(
+                "Microsoft.WindowsCalculator_2021.2607.0.0_neutral_~_8wekyb3d8bbwe"
+            ),
             Some("microsoft.windowscalculator_8wekyb3d8bbwe".to_string())
         );
         assert_eq!(

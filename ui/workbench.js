@@ -163,12 +163,32 @@ const categoryLabel = (cat) => {
   return cat;
 };
 const allCategories = () => [ALL_CATEGORY, ...state.categories];
-const fav = (id) => state.prefs.favorites.includes(id),
-  hidden = (id) => state.prefs.hidden.includes(id);
+const options = () => window.workbenchOptions ?? {};
+const index = {
+  apps: new Map(),
+  favorites: new Set(),
+  hidden: new Set(),
+  categories: new Set(state.categories),
+};
+const fav = (id) => index.favorites.has(id);
+const hidden = (id) => index.hidden.has(id);
+const grids = new Map();
+let scoped = null;
+let columns = 7;
+let frequentColumns = 7;
+let layoutFrame = 0;
+let virtualFrame = 0;
+let iconFrame = 0;
+let firstCatalog = true;
+const pageStarted = performance.now();
+const changedIcons = new Set();
+function measure(stage, start, count) {
+  if (options().perf) console.debug("workbench", stage, performance.now() - start, count);
+}
 const category = (a) => {
     const raw =
       state.prefs.categories[a.id] ?? a.suggestedCategory ?? state.defaultCategory;
-    return state.categories.includes(raw) ? raw : state.defaultCategory;
+    return index.categories.has(raw) ? raw : state.defaultCategory;
   },
   uses = (a) => state.prefs.launches[a.id] || 0;
 const source = (a) => (a.system ? t("systemGroup") : t("userGroup"));
@@ -178,13 +198,15 @@ const make = (tag, cls, text) => {
   if (text !== undefined) n.textContent = text;
   return n;
 };
-const scopeApps = () =>
-  state.apps.filter(
-    (a) =>
-      !hidden(a.id) &&
+function scopeApps() {
+  if (scoped?.scope !== state.scope) {
+    const apps = state.apps.filter((a) => !hidden(a.id) &&
       (state.scope !== "frequent" || uses(a) > 0) &&
-      (state.scope !== "favorite" || fav(a.id)),
-  );
+      (state.scope !== "favorite" || fav(a.id)));
+    scoped = { scope: state.scope, apps };
+  }
+  return scoped.apps;
+}
 function visible() {
   const apps = scopeApps().filter(
     (a) =>
@@ -261,32 +283,91 @@ function toast(message, undo) {
   container.append(box);
   setTimeout(() => box.remove(), 3500);
 }
-function icon(app) {
-  if (app.icon) {
-    const i = make("img", "icon");
-    i.alt = "";
-    i.src = app.icon;
-    return i;
-  }
+function iconFallback(app) {
   const placeholder = make("span", "icon fallback", Array.from(app.name)[0] || "◇");
   placeholder.dataset.id = app.id;
   return placeholder;
 }
-function updateIcons(batch) {
-  const updated = new Map();
-  for (const [index, image] of batch) {
-    const app = state.apps[index];
-    if (app) {
-      app.icon = image;
-      updated.set(app.id, app);
+let scrollingFast = false;
+let scrollTimer = 0;
+const positions = new WeakMap();
+function onListScroll(event) {
+  const area = event.currentTarget;
+  const last = positions.get(area) ?? { top: 0, time: event.timeStamp - 16 };
+  const distance = Math.abs(area.scrollTop - last.top);
+  const elapsed = Math.min(100, Math.max(1, event.timeStamp - last.time));
+  positions.set(area, { top: area.scrollTop, time: event.timeStamp });
+  if (options().scrollIdleMs && (scrollingFast || distance > Math.max(80, elapsed * 2))) {
+    scrollingFast = true;
+    clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(() => {
+      scrollingFast = false;
+      for (const list of [...grids.values(), drawerList]) {
+        for (const node of list.nodes.values()) {
+          if (node.deferred && !node.closest("[hidden]")) updateImage(node, node.app);
+        }
+      }
+    }, options().scrollIdleMs);
+  }
+  scheduleVirtual();
+}
+function icon(app, node) {
+  node.deferred = !!app.icon && scrollingFast;
+  const image = node.image;
+  if (!app.icon || node.deferred) {
+    image?.removeAttribute("src");
+    return iconFallback(app);
+  }
+  const img = node.image ??= make("img", "icon");
+  img.alt = "";
+  img.loading = "lazy";
+  img.fetchPriority = "low";
+  img.decoding = "async";
+  img.onerror = () => {
+    if (img.isConnected && img.complete && !img.naturalWidth && node.app === app) {
+      img.replaceWith(iconFallback(app));
+    }
+  };
+  if (img.getAttribute("src") !== app.icon) img.src = app.icon;
+  return img;
+}
+function updateImage(node, app) {
+  const old = node.querySelector(".icon");
+  const next = icon(app, node);
+  if (old !== next) old?.replaceWith(next);
+}
+function eachCard(id, callback) {
+  for (const grid of grids.values()) {
+    const node = grid.nodes.get(id);
+    if (node) callback(node);
+  }
+}
+function flushIcons() {
+  iconFrame = 0;
+  for (const id of changedIcons) {
+    const app = index.apps.get(id);
+    if (!app) continue;
+    eachCard(id, (node) => updateImage(node, app));
+    if (!el("filterDrawer").hidden) {
+      const row = drawerList.nodes.get(id);
+      if (row) updateImage(row, app);
     }
   }
-  document.querySelectorAll(".icon.fallback").forEach((node) => {
-    const app = updated.get(node.dataset.id);
-    if (app) node.replaceWith(icon(app));
-  });
+  changedIcons.clear();
+}
+function updateIcons(batch) {
+  for (const [position, image] of batch) {
+    const app = state.apps[position];
+    if (!app) continue;
+    app.icon = image;
+    changedIcons.add(app.id);
+  }
+  // Legacy callers and the standalone WebView fixture expect immediate updates.
+  if (!options().layoutFrame) flushIcons();
+  else if (!iconFrame) iconFrame = requestAnimationFrame(flushIcons);
 }
 function highlightedText(text, hitList) {
+  if (!hitList?.length) return document.createTextNode(text);
   const fragment = document.createDocumentFragment();
   const hits = new Set(hitList || []);
   let run = null,
@@ -310,7 +391,7 @@ function nameLabel(app) {
 function updateFooter() {
   const hint = el("footerHint");
   const previewId = state.hovered ?? state.selected;
-  const app = previewId ? state.apps.find((a) => a.id === previewId) : null;
+  const app = previewId ? index.apps.get(previewId) : null;
   if (app) {
     hint.textContent = `${app.name} · ${categoryLabel(category(app))}`;
     hint.title = app.path ? `${app.name}\n${app.path}` : app.name;
@@ -337,7 +418,7 @@ function select(id) {
   for (const changed of new Set([previous, id])) {
     if (!changed) continue;
     const on = changed === id;
-    document.querySelectorAll(`.card[data-id="${CSS.escape(changed)}"]`).forEach((c) => {
+    eachCard(changed, (c) => {
       c.classList.toggle("selected", on);
       c.setAttribute("aria-pressed", String(on));
     });
@@ -355,15 +436,9 @@ function place(node, x, y) {
   node.style.top = `${Math.max(minY, Math.min(y, maxY))}px`;
 }
 function setContext(id) {
+  eachCard(state.context, (node) => node.classList.remove("context-open"));
   state.context = id;
-  document.querySelectorAll(".card.context-open").forEach((c) => {
-    c.classList.remove("context-open");
-  });
-  if (id) {
-    document
-      .querySelectorAll(`.card[data-id="${CSS.escape(id)}"]`)
-      .forEach((c) => c.classList.add("context-open"));
-  }
+  if (id) eachCard(id, (node) => node.classList.add("context-open"));
 }
 function menu(app, x, y) {
   closeHistoryPopover();
@@ -373,7 +448,7 @@ function menu(app, x, y) {
   el("contextAppPath").textContent = app.path || "";
   el("ctxFavoriteLabel").textContent = fav(app.id) ? t("ctxRemoveFavorite") : t("ctxAddFavorite");
   const manual = Object.hasOwn(state.prefs.categories, app.id);
-  const suggested = state.categories.includes(app.suggestedCategory)
+  const suggested = index.categories.has(app.suggestedCategory)
     ? app.suggestedCategory
     : state.defaultCategory;
   const choices = ["auto", ...state.categories].map((value) => {
@@ -404,13 +479,16 @@ function menu(app, x, y) {
   el("contextMenu").hidden = false;
   place(el("contextMenu"), x, y);
 }
-function card(app, compact) {
-  const c = make("button", compact ? "card compact" : "card");
+function card(app, compact, recycled) {
+  const c = recycled ?? make("button", compact ? "card compact" : "card");
+  c.replaceChildren();
   c.dataset.id = app.id;
   c.title = app.name;
   c.setAttribute("aria-label", app.name);
-  c.setAttribute("aria-pressed", "false");
-  c.append(icon(app));
+  c.classList.toggle("selected", app.id === state.selected);
+  c.classList.toggle("context-open", app.id === state.context);
+  c.setAttribute("aria-pressed", String(app.id === state.selected));
+  c.append(icon(app, c));
   const label = nameLabel(app);
   if (compact) {
     const d = make("div");
@@ -477,6 +555,8 @@ function updateGridLayout() {
   const maxFreqCols = Math.max(2, Math.floor((freqAvailable + 8) / (128 + 8)));
   const freqCols = Math.min(preferred, maxFreqCols);
 
+  columns = cols;
+  frequentColumns = freqCols;
   const root = document.documentElement;
   root.style.setProperty("--grid-cols", String(cols));
   root.style.setProperty("--frequent-cols", String(freqCols));
@@ -524,6 +604,11 @@ function scrollActiveCategoryIntoView(smooth = true) {
 }
 function paintTabs() {
   const base = scopeApps();
+  const counts = new Map();
+  for (const app of base) {
+    const key = category(app);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
   document
     .querySelectorAll("[data-scope]")
     .forEach((b) =>
@@ -540,7 +625,7 @@ function paintTabs() {
         make(
           "small",
           "",
-          i ? base.filter((a) => category(a) === cat).length : base.length,
+          i ? counts.get(cat) ?? 0 : base.length,
         ),
       );
       b.onclick = () => {
@@ -554,9 +639,135 @@ function paintTabs() {
   tabs.scrollLeft = prevScroll;
   updateCategoryScroll();
 }
+// A grid owns exactly its mounted cards. Dropping a row also drops its listeners and icon references.
+function newList(element, compact = false) {
+  return { element, compact, nodes: new Map(), pool: [], items: [], virtual: false };
+}
+function wantsVirtual(length, viewportRows, cols) {
+  const base = options().incremental === false ? 0 : options().virtualThreshold ?? 0;
+  const threshold = options().dynamicThreshold ? Math.min(base, (viewportRows + 8) * cols) : base;
+  return threshold > 0 && length >= threshold;
+}
+function setGrid(element, items, compact = false) {
+  let grid = grids.get(element);
+  if (!grid) {
+    grid = newList(element, compact);
+    grids.set(element, grid);
+  }
+  grid.items = items;
+  grid.virtual = !compact && wantsVirtual(items.length, Math.ceil(el("gridScrollArea").clientHeight / 118), columns);
+  grid.positions = grid.virtual ? new Map(items.map((a, i) => [a.id, i])) : null;
+  if (grid.virtual) {
+    grid.range = null;
+    layoutVirtual(grid);
+    scheduleVirtual();
+  } else {
+    element.style.height = "";
+    element.style.gridAutoRows = "";
+    reconcile(grid, items);
+  }
+}
+// Both views retain matching nodes, then bind departures to newly visible IDs. The pool
+// belongs to the view, so a recycled restore button can never inherit launch behavior.
+function reconcile(grid, items) {
+  const { element, nodes, pool, compact } = grid;
+  const start = performance.now();
+  const next = new Map();
+  const wanted = new Set(items.map((app) => app.id));
+  const limit = options().incremental === false ? 0 : options().poolSize ?? 0;
+  let reused = 0;
+  for (const [id, node] of nodes) {
+    if (wanted.has(id)) continue;
+    node.remove();
+    if (node.image) {
+      node.image.onerror = null;
+      node.image.removeAttribute("src");
+    }
+    if (pool.length < limit) pool.push(node);
+  }
+  let cursor = element.firstElementChild;
+  for (const app of items) {
+    let node = nodes.get(app.id);
+    const label = grid.drawer ? state.lang + category(app) : compact ? categoryLabel(category(app)) : "";
+    const match = grid.drawer ? null : state.matches.get(app.id);
+    if (options().incremental === false || node?.app !== app || node.match !== match || node.label !== label) {
+      const recycled = node ?? pool.pop();
+      if (recycled) reused++;
+      node = grid.drawer ? restoreRow(app, recycled) : card(app, compact, recycled);
+      node.app = app;
+      node.match = match;
+      node.label = label;
+    } else if (node.deferred && !scrollingFast) updateImage(node, app);
+    if (grid.virtual) {
+      const position = grid.positions.get(app.id);
+      const cols = grid.drawer ? 1 : columns;
+      node.style.gridRow = String(1 + Math.floor(position / cols));
+      node.style.gridColumn = String(1 + position % cols);
+    } else if (node.style.gridRow) {
+      node.style.gridRow = "";
+      node.style.gridColumn = "";
+    }
+    if (node !== cursor) element.insertBefore(node, cursor);
+    else cursor = cursor.nextElementSibling;
+    next.set(app.id, node);
+  }
+  grid.nodes = next;
+  if (reused) measure("ui.reused", start, reused);
+}
+function visibleRange(grid, first, end, cols, target = -1) {
+  const { element, items } = grid;
+  if (target < 0 && grid.range?.first === first && grid.range.end === end && grid.range.cols === cols) return;
+  grid.range = { first, end, cols };
+  const visible = items.slice(first, end);
+  const active = document.activeElement?.closest(".card,.restoreRow");
+  const focused = active?.parentElement === element ? grid.positions.get(active.dataset.id) : -1;
+  // Keep focus and pending navigation reachable outside the current viewport.
+  for (const pos of new Set([grid.drawer ? -1 : 0, focused, target])) {
+    if (items[pos] && (pos < first || pos >= end)) visible.push(items[pos]);
+  }
+  visible.sort((a, b) => grid.positions.get(a.id) - grid.positions.get(b.id));
+  reconcile(grid, visible);
+}
+function layoutVirtual(grid, target = -1) {
+  const { element, items } = grid;
+  if (element.closest("[hidden]")) return;
+  const area = el("gridScrollArea");
+  const dense = area.classList.contains("dense-grid");
+  const gap = dense ? 8 : 10;
+  const width = (element.clientWidth - gap * (columns - 1)) / columns;
+  const row = dense ? 110 : Math.max(124, width);
+  const pitch = row + gap;
+  const height = Math.ceil(items.length / columns) * pitch - gap;
+  element.style.height = height + "px";
+  element.style.gridAutoRows = row + "px";
+  const offset = area.getBoundingClientRect().top - element.getBoundingClientRect().top;
+  const first = Math.max(0, Math.floor(offset / pitch) - 3) * columns;
+  const end = Math.max(0, Math.ceil((offset + area.clientHeight) / pitch) + 3) * columns;
+  visibleRange(grid, first, end, columns, target);
+}
+function refreshVirtual() {
+  virtualFrame = 0;
+  layoutDrawer();
+  for (const grid of grids.values()) if (grid.virtual) layoutVirtual(grid);
+}
+function scheduleVirtual() {
+  if (!virtualFrame) virtualFrame = requestAnimationFrame(refreshVirtual);
+}
+function scheduleLayout() {
+  resizeBounds = null;
+  if (layoutFrame) return;
+  const apply = () => {
+    layoutFrame = 0;
+    updateGridLayout();
+    updateCategoryScroll();
+    refreshVirtual();
+  };
+  if (options().layoutFrame === false) apply();
+  else layoutFrame = requestAnimationFrame(apply);
+}
 function renderBrowse(found) {
   const limit = Math.max(0, state.frequentLimit);
-  const top = limit
+  const top = limit && state.scope === "all" && state.category === ALL_CATEGORY
     ? scopeApps()
         .filter((a) => uses(a) > 0)
         .sort((a, b) => uses(b) - uses(a))
@@ -569,7 +780,7 @@ function renderBrowse(found) {
     top.length
   );
   el("frequentBarCount").textContent = `${top.length} / ${limit}`;
-  el("frequentBarGrid").replaceChildren(...top.map((a) => card(a, true)));
+  setGrid(el("frequentBarGrid"), top, true);
   for (const [kind, prefix, title, jump] of [
     ["user", "userInstalled", t("userGroup"), "jumpUserBtn"],
     ["system", "systemInstalled", t("systemGroup"), "jumpSystemBtn"],
@@ -581,9 +792,7 @@ function renderBrowse(found) {
     el(kind + "GroupTitle").textContent = `${title} (${items.length})`;
     const grid = el(prefix + "Grid");
     grid.hidden = state.collapsed[kind];
-    grid.replaceChildren(
-      ...(grid.hidden ? [] : items.map((a) => card(a, false))),
-    );
+    setGrid(grid, grid.hidden ? [] : items);
     el(jump).disabled = !items.length;
   }
 }
@@ -600,32 +809,61 @@ function paintStatus() {
       ? t("searching")
       : t("appCount", resultCount);
 }
+const drawerList = newList(el("filteredListContainer"));
+drawerList.drawer = true;
+const drawerPitch = 66;
+function restoreRow(app, recycled) {
+  const row = recycled ?? make("div", "restoreRow");
+  row.dataset.id = app.id;
+  const info = make("div");
+  const name = make("strong", "", app.name);
+  name.title = app.name;
+  info.append(name, make("small", "", source(app) + " · " + categoryLabel(category(app))));
+  const button = make("button", "restore", t("restoreOne"));
+  button.onclick = () => send("restore", { id: app.id });
+  row.replaceChildren(icon(app, row), info, button);
+  return row;
+}
+function layoutDrawer(target = -1) {
+  const { element, virtual } = drawerList;
+  if (!virtual || el("filterDrawer").hidden) return;
+  const first = Math.max(0, Math.floor(element.scrollTop / drawerPitch) - 4);
+  const end = Math.ceil((element.scrollTop + element.clientHeight) / drawerPitch) + 4;
+  visibleRange(drawerList, first, end, 1, target);
+}
 function paintFiltered() {
-  const filtered = state.apps.filter((a) => hidden(a.id));
+  const filtered = state.apps.filter((app) => hidden(app.id));
   el("filteredCountBadge").textContent = filtered.length;
   el("drawerCountBadge").textContent = filtered.length;
   el("clearAllFilteredBtn").disabled = !filtered.length;
   if (el("filterDrawer").hidden) return;
-  el("filteredListContainer").replaceChildren(
-    ...(filtered.length
-      ? filtered.map((a) => {
-          const row = make("div", "restoreRow"),
-            info = make("div"),
-            nameNode = make("strong", "", a.name),
-            b = make("button", "restore", t("restoreOne"));
-          nameNode.title = a.name;
-          info.append(
-            nameNode,
-            make("small", "", source(a) + " · " + categoryLabel(category(a))),
-          );
-          b.onclick = () => send("restore", { id: a.id });
-          row.append(icon(a), info, b);
-          return row;
-        })
-      : [make("small", "", t("noFiltered"))]),
-  );
+  const list = drawerList;
+  const area = list.element;
+  area.querySelector(":scope > small")?.remove();
+  list.items = filtered;
+  list.virtual = options().virtualDrawer && wantsVirtual(filtered.length, Math.ceil(area.clientHeight / drawerPitch), 1);
+  list.range = null;
+  list.positions = list.virtual ? new Map(filtered.map((a, i) => [a.id, i])) : null;
+  area.classList.toggle("virtualDrawer", !!list.virtual);
+  area.style.gridTemplateRows = list.virtual ? `repeat(${filtered.length}, ${drawerPitch}px)` : "";
+  if (list.virtual) layoutDrawer();
+  else reconcile(list, filtered);
+  if (!filtered.length) area.append(make("small", "", t("noFiltered")));
 }
+drawerList.element.addEventListener("scroll", onListScroll, { passive: true });
+drawerList.element.addEventListener("keydown", (event) => {
+  if (!drawerList.virtual || event.key !== "Tab") return;
+  const row = event.target.closest(".restoreRow");
+  if (!row) return;
+  const next = drawerList.positions.get(row.dataset.id) + (event.shiftKey ? -1 : 1);
+  const app = drawerList.items[next];
+  if (!app) return;
+  event.preventDefault();
+  layoutDrawer(next);
+  drawerList.nodes.get(app.id)?.querySelector("button").focus();
+});
 function paintResults() {
+  const start = performance.now();
   state.hovered = null;
   const found = waitingForResults ? [] : visible();
   const searching = !!state.query;
@@ -635,13 +873,14 @@ function paintResults() {
   grid.hidden = !searching;
   if (searching) {
     el("frequentBarSection").hidden = true;
-    grid.replaceChildren(...found.map((app) => card(app, false)));
+    setGrid(grid, found);
     select(found[0]?.id ?? null);
   } else {
-    grid.replaceChildren();
+    setGrid(grid, []);
     renderBrowse(found);
     select(found.some((app) => app.id === state.selected) ? state.selected : null);
   }
+  measure("ui.render", start, found.length);
   resultCount = found.length;
   paintStatus();
 }
@@ -649,11 +888,51 @@ function render() {
   paintTabs();
   paintResults();
 }
+let searchTimer = 0;
+let queryStart = 0;
+function sendSearch() {
+  searchTimer = 0;
+  if (waitingForResults) send("search", { query: state.query, request });
+}
+// The public results event stays atomic. Retire partial batches on every query/catalog change.
+let incoming = [];
+window.workbenchPart = (ticket, offset, last, rows) => {
+  if (!waitingForResults || ticket !== request || incoming.length !== offset) return;
+  const append = (position, score, hits, categoryMatch, categoryHits) => {
+    const item = { id: state.apps[position].id, score, hits };
+    if (categoryMatch != null) Object.assign(item, { categoryMatch, categoryHits });
+    incoming.push(item);
+  };
+  if (typeof rows[0] === "number") {
+    const [first, count, score, hits, label, categoryHits] = rows;
+    for (let i = 0; i < count; i++) append(first + i, score, hits, label, categoryHits);
+  } else {
+    for (const row of rows) append(...row);
+  }
+  if (last) {
+    const items = incoming;
+    incoming = [];
+    window.workbenchEvent("results", { request: ticket, items });
+  }
+};
 function requestResults() {
+  incoming = [];
+  clearTimeout(searchTimer);
+  searchTimer = 0;
   request++;
   waitingForResults = !!state.query;
   state.matches.clear();
-  if (waitingForResults) send("search", { query: state.query, request });
+  if (!waitingForResults && options().searchMs !== undefined && queryStart) {
+    // Cancel pending scoring and clear the native launch-history query on Escape.
+    send("search", { query: "", request });
+    queryStart = 0;
+  }
+  if (waitingForResults) {
+    queryStart = performance.now();
+    const delay = options().searchMs ?? 0;
+    if (delay && !pendingLaunch) searchTimer = setTimeout(sendSearch, delay);
+    else sendSearch();
+  }
   paintResults();
 }
 function search() {
@@ -673,7 +952,7 @@ function reset() {
   state.scope = "all";
   state.category = ALL_CATEGORY;
   el("searchInput").value = "";
-  state.selected = null;
+  select(null);
   state.hovered = null;
   paintTabs();
   el("categoryTabs").scrollLeft = 0;
@@ -756,7 +1035,21 @@ function drawer(open, returnFocus = true) {
     updateFooter();
     paintFiltered();
     el("closeFilterDrawerBtn").focus();
-  } else if (returnFocus) el("openFilterDrawerBtn").focus();
+  } else {
+    drawerList.nodes.clear();
+    drawerList.pool.length = 0;
+    drawerList.items = [];
+    drawerList.positions = null;
+    drawerList.virtual = false;
+    drawerList.element.style.gridTemplateRows = "";
+    drawerList.element.classList.remove("virtualDrawer");
+    el("filteredListContainer").replaceChildren();
+    if (returnFocus) el("openFilterDrawerBtn").focus();
+  }
+}
+function sameFields(a, b) {
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((key) => a[key] === b[key]);
 }
 window.workbenchEvent = (type, data) => {
   switch (type) {
@@ -769,6 +1062,7 @@ window.workbenchEvent = (type, data) => {
         applyTheme();
       }
       if (typeof data?.transparentFrame === "boolean") {
+        resizeBounds = null;
         document.documentElement.classList.toggle("transparent-frame", data.transparentFrame);
         updateGridLayout();
         updateCategoryScroll();
@@ -776,6 +1070,7 @@ window.workbenchEvent = (type, data) => {
       if (Array.isArray(data?.categories) && data.categories.length) {
         state.categories = data.categories;
       }
+      index.categories = new Set(state.categories);
       if (typeof data?.defaultCategory === "string" && data.defaultCategory) {
         state.defaultCategory = data.defaultCategory;
       }
@@ -790,7 +1085,7 @@ window.workbenchEvent = (type, data) => {
       }
       if (
         state.category !== ALL_CATEGORY &&
-        !state.categories.includes(state.category)
+        !index.categories.has(state.category)
       ) {
         state.category = ALL_CATEGORY;
       }
@@ -798,30 +1093,76 @@ window.workbenchEvent = (type, data) => {
       updateGridLayout();
       paintTabs();
       scrollActiveCategoryIntoView(false);
-      paintResults();
+      if (state.query) requestResults();
+      else paintResults();
       paintFiltered();
       break;
     case "catalog":
-      state.apps = data;
+      if (changedIcons.size) {
+        cancelAnimationFrame(iconFrame);
+        flushIcons();
+      }
+      // Reuse unchanged app objects so a partial catalog update can retain card identity.
+      state.apps = data.map((app) => {
+        const previous = index.apps.get(app.id);
+        return previous && sameFields(previous, app) ? previous : app;
+      });
+      index.apps = new Map(state.apps.map((app) => [app.id, app]));
+      if (firstCatalog && options().perf) {
+        firstCatalog = false;
+        requestAnimationFrame(() => measure("startup.first_render", pageStarted, data.length));
+      }
+      scoped = null;
       closeMenu();
       paintFiltered();
       paintTabs();
       requestResults();
       break;
-    case "preferences":
+    case "preferences": {
+      const previous = state.prefs;
+      const oldFavorites = index.favorites;
       state.prefs = data;
+      index.favorites = new Set(data.favorites);
+      index.hidden = new Set(data.hidden);
+      scoped = null;
+      for (const id of new Set([...oldFavorites, ...index.favorites])) {
+        if (oldFavorites.has(id) === fav(id)) continue;
+        eachCard(id, (node) => {
+          if (node.classList.contains("compact")) return;
+          if (fav(id)) node.append(make("span", "favoriteMark", "★"));
+          else node.querySelector(".favoriteMark")?.remove();
+        });
+      }
+      const favoritesChanged = !sameFields(previous.favorites, data.favorites);
+      if (favoritesChanged && options().incremental !== false && state.scope !== "favorite" &&
+          sameFields(previous.hidden, data.hidden) && sameFields(previous.categories, data.categories) &&
+          sameFields(previous.launches, data.launches)) {
+        updateFooter();
+        break;
+      }
       paintFiltered();
       paintTabs();
       requestResults();
       break;
+    }
     case "icons":
       updateIcons(data);
       break;
     case "results":
       if (!waitingForResults || data.request !== request) return;
       waitingForResults = false;
-      state.matches = new Map(data.items.map((item) => [item.id, item]));
+      state.matches = new Map();
+      for (const item of data.items) state.matches.set(item.id, item);
       paintResults();
+      measure("ui.input_to_results", queryStart, data.items.length);
+      if (options().perf) {
+        const start = queryStart;
+        const count = data.items.length;
+        const current = request;
+        requestAnimationFrame(() => {
+          if (current === request) measure("ui.input_to_frame", start, count);
+        });
+      }
       if (pendingLaunch) {
         pendingLaunch = false;
         launchFirst();
@@ -925,13 +1266,11 @@ el("categoryTabs").addEventListener("focusin", (e) => {
   }
 });
 if (typeof ResizeObserver === "function") {
-  new ResizeObserver(updateCategoryScroll).observe(el("categoryBar"));
-  new ResizeObserver(updateGridLayout).observe(el("gridScrollArea"));
+  new ResizeObserver(scheduleLayout).observe(el("categoryBar"));
+  new ResizeObserver(scheduleLayout).observe(el("gridScrollArea"));
 }
-window.addEventListener("resize", () => {
-  updateCategoryScroll();
-  updateGridLayout();
-});
+window.addEventListener("resize", scheduleLayout);
+el("gridScrollArea").addEventListener("scroll", onListScroll, { passive: true });
 document.addEventListener("click", (e) => {
   if (!el("contextMenu").contains(e.target)) closeMenu();
   if (!el("historyPopover").contains(e.target) && e.target !== el("searchInput")) {
@@ -948,16 +1287,63 @@ el("gridScrollArea").addEventListener("mouseleave", () => {
   }
 });
 document.addEventListener("contextmenu", (e) => e.preventDefault());
+function visibleGrids() {
+  const ids = state.query ? ["searchGrid"] : ["frequentBarGrid", "userInstalledGrid", "systemInstalledGrid"];
+  return ids.map((id) => grids.get(el(id))).filter((grid) =>
+    grid?.items.length && !grid.element.closest("[hidden]"));
+}
+function appAt(position) {
+  for (const grid of visibleGrids()) {
+    if (position < grid.items.length) return grid.items[position];
+    position -= grid.items.length;
+  }
+}
 function launchFirst() {
-  const first = firstCard();
-  if (first) send("launch", { id: first.dataset.id });
+  const first = appAt(0);
+  if (first) send("launch", { id: first.id });
 }
 function firstCard() {
-  if (state.query) return el("searchGrid").firstElementChild;
-  return [...document.querySelectorAll(".card")].find((card) => !card.closest("[hidden]"));
+  const grid = visibleGrids()[0];
+  return grid?.nodes.get(grid.items[0].id);
 }
 function visibleCards() {
-  return [...document.querySelectorAll(".card")].filter((b) => !b.closest("[hidden]"));
+  return visibleGrids().flatMap((grid) => Array.from(grid.nodes.values()));
+}
+function navigateGrid(active, key, pages = 0) {
+  const groups = visibleGrids();
+  const grid = grids.get(active?.parentElement) ?? groups[0];
+  if (!grid) return;
+  const position = active?.dataset.id ? grid.positions?.get(active.dataset.id) ?? grid.items.findIndex((a) => a.id === active.dataset.id) : 0;
+  const current = Math.max(0, position);
+  const cols = grid.compact ? frequentColumns : columns;
+  const direction = key === "ArrowUp" || key === "ArrowLeft" ? -1 : 1;
+  const vertical = key === "ArrowUp" || key === "ArrowDown";
+  let next = current + direction;
+  if (vertical) {
+    const row = Math.floor(current / cols) + direction * Math.max(1, pages);
+    if (row >= 0 && row * cols < grid.items.length) {
+      next = Math.min(row * cols + current % cols, grid.items.length - 1);
+    } else if (pages) {
+      next = direction < 0 ? -1 : grid.items.length;
+    } else if (groups[groups.indexOf(grid) + direction]) {
+      next = direction < 0 ? -1 : grid.items.length;
+    }
+  }
+  let destination = grid;
+  if (next < 0 || next >= grid.items.length) {
+    destination = groups[groups.indexOf(grid) + direction];
+    if (!destination) {
+      destination = grid;
+      next = direction < 0 ? 0 : grid.items.length - 1;
+    } else {
+      const width = destination.compact ? frequentColumns : columns;
+      const last = destination.items.length - 1;
+      const start = direction < 0 ? Math.floor(last / width) * width : 0;
+      next = vertical ? Math.min(last, start + current % cols, start + width - 1) : direction < 0 ? last : 0;
+    }
+  }
+  if (destination.virtual) layoutVirtual(destination, next);
+  destination.nodes.get(destination.items[next].id)?.focus();
 }
 function targetAppId() {
   return (
@@ -971,12 +1357,15 @@ function targetCard(id) {
   if (!id) return null;
   const active = document.activeElement?.closest(".card");
   if (active && active.dataset.id === id) return active;
-  return document.querySelector(`.card[data-id="${CSS.escape(id)}"]`);
+  for (const grid of visibleGrids()) {
+    if (grid.nodes.has(id)) return grid.nodes.get(id);
+  }
+  return null;
 }
 function openContextMenuForTarget() {
   const id = targetAppId();
   if (!id) return;
-  const app = state.apps.find((item) => item.id === id);
+  const app = index.apps.get(id);
   if (!app) return;
   const cardNode = targetCard(id);
   const rect = cardNode?.getBoundingClientRect();
@@ -988,6 +1377,11 @@ function openContextMenuForTarget() {
 function pageGrid(direction) {
   const area = el("gridScrollArea");
   const step = Math.max(120, Math.round(area.clientHeight * 0.85));
+  if (visibleGrids().some((grid) => grid.virtual) && (state.query || document.activeElement?.closest(".card"))) {
+    const row = (document.activeElement?.closest(".card") ?? firstCard())?.offsetHeight || 124;
+    navigateGrid(document.activeElement, direction > 0 ? "ArrowDown" : "ArrowUp", Math.ceil(step / (row + 10)));
+    return;
+  }
   area.scrollBy({ top: direction * step, behavior: "smooth" });
   const cards = visibleCards();
   if (!cards.length) return;
@@ -1177,8 +1571,8 @@ document.addEventListener("keydown", (e) => {
   if (digit !== null) {
     e.preventDefault();
     if (!e.repeat) {
-      const target = visibleCards()[digit - 1];
-      if (target) send("launch", { id: target.dataset.id });
+      const target = appAt(digit - 1);
+      if (target) send("launch", { id: target.id });
     }
     return;
   }
@@ -1239,7 +1633,7 @@ document.addEventListener("keydown", (e) => {
     }
     if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
       const id = targetAppId();
-      const app = id ? state.apps.find((item) => item.id === id) : null;
+      const app = id ? index.apps.get(id) : null;
       if (app) {
         e.preventDefault();
         if (!e.repeat) {
@@ -1297,13 +1691,24 @@ document.addEventListener("keydown", (e) => {
   }
   if (e.key === "Enter" && !e.repeat) {
     if (active) send("launch", { id: active.dataset.id });
-    else if (waitingForResults) pendingLaunch = true;
+    else if (waitingForResults) {
+      pendingLaunch = true;
+      if (searchTimer) {
+        clearTimeout(searchTimer);
+        sendSearch();
+      }
+    }
     else launchFirst();
     e.preventDefault();
     return;
   }
   if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) return;
   if (input && e.key !== "ArrowDown" && !(state.query && e.key === "ArrowUp")) return;
+  if ((options().incremental || visibleGrids().some((grid) => grid.virtual)) && (active || state.query)) {
+    navigateGrid(active, e.key);
+    e.preventDefault();
+    return;
+  }
   const buttons = visibleCards();
   if (!buttons.length) return;
   const next = input && !state.query ? buttons[0] : adjacentCard(buttons, active ?? buttons[0], e.key);
@@ -1320,11 +1725,12 @@ const RESIZE_CURSORS = {
   7: "nesw-resize",
   8: "nwse-resize",
 };
+let resizeBounds;
 function resizeEdge(clientX, clientY, target) {
   if (!el("contextMenu").hidden && target?.closest?.("#contextMenu")) {
     return 0;
   }
-  const rect = el("workbenchWindow").getBoundingClientRect();
+  const rect = resizeBounds ??= el("workbenchWindow").getBoundingClientRect();
   const outerGrip = 6;
   const innerGrip = 5;
   if (
@@ -1357,7 +1763,10 @@ function resizeEdge(clientX, clientY, target) {
           ? 2
           : 0;
 }
+let cursorEdge = 0;
 function setResizeCursor(edge) {
+  if (cursorEdge === edge) return;
+  cursorEdge = edge;
   if (edge) {
     document.documentElement.dataset.resize = RESIZE_CURSORS[edge];
   } else {
@@ -1374,6 +1783,7 @@ document.addEventListener(
   "mousedown",
   (event) => {
     if (event.button !== 0) return;
+    resizeBounds = null;
     const edge = resizeEdge(event.clientX, event.clientY, event.target);
     if (edge) {
       event.preventDefault();

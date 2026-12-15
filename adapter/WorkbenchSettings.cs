@@ -44,21 +44,18 @@ internal sealed class WorkbenchSettings
     public int FrequentLimit { get; set; } = 7;
     public int GridColumns { get; set; } = 7;
 
+    private string? _loadedText;
     public string? LoadError { get; private set; }
 
     public static WorkbenchSettings Load(string rulesPath)
     {
         var settings = new WorkbenchSettings();
-        if (!File.Exists(rulesPath)) return settings;
 
         try
         {
             string text = File.ReadAllText(rulesPath);
-            if (JsonNode.Parse(text) is not JsonObject root)
-            {
-                settings.LoadError = "rules.json 根节点不是 JSON 对象，当前显示默认设置。";
-                return settings;
-            }
+            settings._loadedText = text;
+            JsonObject root = ParseRoot(text);
 
             if (TryGetString(root, "defaultCategory") is { } defCat && IsValidCategoryName(defCat))
                 settings.DefaultCategory = defCat.Trim();
@@ -120,7 +117,11 @@ internal sealed class WorkbenchSettings
                     settings.GridColumns = Math.Clamp(cols, 4, 10);
             }
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException)
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+        {
+            // A fresh installation has no rules file yet.
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException or ArgumentException)
         {
             settings.LoadError = $"读取 rules.json 失败：{error.Message}";
         }
@@ -130,11 +131,12 @@ internal sealed class WorkbenchSettings
 
     public void Save(string rulesPath, string? removedCategory = null)
     {
-        JsonObject root = TryReadExistingRoot(rulesPath) ?? new JsonObject
+        if (LoadError is not null) throw new IOException(LoadError);
+        JsonObject root = _loadedText is null ? new JsonObject
         {
             ["version"] = 1,
             ["mode"] = "merge",
-        };
+        } : ParseRoot(_loadedText);
 
         var categories = new JsonArray();
         foreach (string cat in Categories)
@@ -197,7 +199,8 @@ internal sealed class WorkbenchSettings
     {
         if (File.Exists(rulesPath)) return;
         Save(rulesPath);
-        if (TryReadExistingRoot(rulesPath) is { } root && !root.ContainsKey("categoryRules"))
+        var root = ParseRoot(_loadedText!);
+        if (!root.ContainsKey("categoryRules"))
         {
             root["categoryRules"] = new JsonArray();
             WriteJsonAtomically(rulesPath, root);
@@ -218,28 +221,36 @@ internal sealed class WorkbenchSettings
             _ => "auto",
         };
 
-    private static JsonObject? TryReadExistingRoot(string rulesPath)
+    private static JsonObject ParseRoot(string text)
     {
-        if (!File.Exists(rulesPath)) return null;
-        try
-        {
-            return JsonNode.Parse(File.ReadAllText(rulesPath)) as JsonObject;
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
-        {
-            return null;
-        }
+        if (JsonNode.Parse(text) is not JsonObject root)
+            throw new IOException("rules.json 根节点必须是 JSON 对象。");
+        foreach (var field in new[] { "sources", "filter", "workbench" })
+            if (root[field] is not (null or JsonObject))
+                throw new IOException($"rules.json 中的 {field} 必须是对象。");
+        foreach (var field in new[] { "categories", "categoryRules" })
+            if (root[field] is not (null or JsonArray))
+                throw new IOException($"rules.json 中的 {field} 必须是数组。");
+        return root;
     }
 
-    private static void WriteJsonAtomically(string rulesPath, JsonObject root)
+    private void WriteJsonAtomically(string rulesPath, JsonObject root)
     {
         string dir = Path.GetDirectoryName(rulesPath)!;
         Directory.CreateDirectory(dir);
         string temporary = $"{rulesPath}.{Guid.NewGuid():N}.tmp";
         try
         {
-            File.WriteAllText(temporary, root.ToJsonString(SerializerOptions));
-            File.Move(temporary, rulesPath, overwrite: true);
+            string next = root.ToJsonString(SerializerOptions);
+            File.WriteAllText(temporary, next);
+            // Reject a stale settings panel, including files replaced by the advanced editor.
+            if (_loadedText is not null && File.ReadAllText(rulesPath) != _loadedText)
+                throw new IOException("rules.json 已在外部修改，请重新打开设置面板。");
+            if (_loadedText is null)
+                File.Move(temporary, rulesPath, overwrite: false);
+            else
+                File.Replace(temporary, rulesPath, rulesPath + ".bak");
+            _loadedText = next;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
